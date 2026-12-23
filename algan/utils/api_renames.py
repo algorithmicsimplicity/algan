@@ -92,6 +92,39 @@ def _renamed_keywords(**renames):
     return decorate
 
 
+def _answers_manim_keywords(**answers):
+    """Decorate a method so a Manim keyword it does not take says what to write.
+
+    For the keywords with no Algan spelling to rename them to, where
+    :func:`_renamed_keywords` would have nothing to name: each value is the whole
+    sentence that follows "has no `keyword` argument".
+    """
+
+    def decorate(func):
+        @functools.wraps(func)
+        def wrapper(*args, **kwargs):
+            for name in kwargs:
+                if name in answers:
+                    raise AlganConfigurationError(
+                        f"{func.__name__}() has no `{name}` argument: {answers[name]}"
+                    )
+            return func(*args, **kwargs)
+
+        return wrapper
+
+    return decorate
+
+
+#: What ``rotate`` answers to Manim's two ways of naming its pivot.
+_ROTATE_MANIM_KEYWORDS = {
+    "about_point": "Algan spells it `about`. Pass `about=` instead.",
+    "about_edge": (
+        "pass the point to turn about instead, such as "
+        "`about=mob.get_edge_point(LEFT)`."
+    ),
+}
+
+
 def _looks_like_radians(value) -> bool:
     """Whether a supplied angle is more plausibly radians than Algan's degrees.
 
