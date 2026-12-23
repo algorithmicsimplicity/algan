@@ -365,7 +365,10 @@ def test_shared_window_resources_render_the_same_frames(monkeypatch):
     assert len(set(arenas)) == 1
     for batch in batches:
         pointer = batch.untyped_storage().data_ptr()
-        assert not start <= pointer < start + size
+        # On MPS a storage's pointer is its buffer object's address, not a place
+        # in GPU memory, so it can name the arena but not a place inside it.
+        assert pointer != start
+        assert batch.device.type == "mps" or not start <= pointer < start + size
     shared = torch.cat(batches)
 
     render_pass = camera_views._render_pass

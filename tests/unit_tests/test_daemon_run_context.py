@@ -116,10 +116,16 @@ def test_a_warning_is_shown_to_every_run_that_raises_it():
         for run in range(2):
             with d._run_context(_FakeJob()):
                 # In place of printing it, which pytest's capture would take.
-                warnings.showwarning = lambda *shown_args, run=run: shown.append(run)
+                warnings.showwarning = lambda message, *_, run=run: shown.append(
+                    (run, str(message))
+                )
                 _warn_from_one_place()
                 _warn_from_one_place()
-    assert shown == [0, 1]
+    # Only this place's: with every filter at "default", the interpreter may
+    # report a ResourceWarning here for something an earlier test left to be
+    # collected, which it did on Python 3.14 in CI.
+    own = [run for run, message in shown if message == "the same place every run"]
+    assert own == [0, 1]
 
 
 def test_warning_filters_a_run_sets_are_not_left_behind():
