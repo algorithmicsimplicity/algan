@@ -22,7 +22,20 @@ import time
 import pytest
 import torch
 
-from algan import BLUE, OUT, PREVIEW, RED, UP, Cube, Scene, Square
+from algan import (
+    BLUE,
+    OUT,
+    PREVIEW,
+    RED,
+    UP,
+    Cube,
+    Cylinder,
+    Off,
+    Scene,
+    Sphere,
+    Square,
+    Text,
+)
 from algan.rendering import fragment_capture
 from algan.viewer.pixels import PixelRecord
 
@@ -256,9 +269,8 @@ def test_circuit_fragments_decode_their_circuit_and_border(fresh_scene):
     """A 2-D mob is a Bezier circuit, and reports what it can rather than a
     triangle's fields.
 
-    A circuit carries no ``tri_obj`` entry, so it has no mesh id and -- until
-    the 2-D mob builders stamp mesh keys too -- no Mob either. What it does have
-    is its circuit index and the border weight folded into the same ref, and
+    A circuit carries no ``tri_obj`` entry, so it has no mesh id. What it does
+    have is its circuit index and the border weight folded into the same ref, and
     both must come back out with the packing's own arithmetic.
     """
     Square().set_color(RED).spawn()
@@ -351,6 +363,89 @@ def test_view_reports_fragments_for_a_clicked_pixel(fresh_scene):
         assert first["opacity"] == pytest.approx(1.0, abs=1e-6)
     finally:
         handle.stop()
+
+
+def inspect_center(scene):
+    """The fragments the page is given for the middle of the last frame."""
+    handle = scene.view(TINY, block=False, open_browser=False)
+    try:
+        session = handle.session
+        found = pixel_when_ready(
+            session,
+            session.total_frames - 1,
+            session.width // 2,
+            session.height // 2,
+        )
+    finally:
+        handle.stop()
+    assert found["available"], found
+    assert not hasattr(scene, "_aux_id_registry"), "the inspection stays armed"
+    return found["fragments"]
+
+
+@pytest.mark.parametrize(
+    ("build", "opacity"),
+    [
+        (lambda: Square(color=RED, opacity=0.4), 0.4),
+        (lambda: Square(color=RED).set_color(RED.set_opacity(0.5)), 0.5),
+        (lambda: Text("I", font_size=300, color=RED, opacity=0.4), 0.4),
+        (lambda: Sphere(color=RED, opacity=0.4), 0.4),
+        (lambda: Cube(color=RED, opacity=0.4), 0.4),
+        (lambda: Cylinder(color=RED, closed=True, direction=OUT), 1.0),
+    ],
+    ids=["shape", "alpha", "text", "sphere", "cube", "cap"],
+)
+def test_a_clicked_pixel_names_the_mob_and_its_opacity(fresh_scene, build, opacity):
+    """Only meshes that stamp a key were named, and ``opacity`` was not read."""
+    with Off():
+        mob = build().spawn()
+    mob.wait(0.5)
+    first = inspect_center(Scene.current())[0]
+    name = type(mob).__name__
+    assert first["mob"] == f"{name} #{mob.id}"
+    assert first["mob_id"] == mob.id
+    assert first["opacity"] == pytest.approx(opacity, abs=1e-5)
+    expected = [float(v) for v in RED.reshape(-1)[:3]]
+    assert first["rgb_srgb"] == pytest.approx(expected, abs=2e-3)
+    # A text's glyphs are a Mob of their own; a cylinder's caps are of its surface.
+    assert (first["part"] is None) == (name != "Text")
+    assert first["words"] == ("'I'" if name == "Text" else "")
+
+
+def test_a_clicked_pixel_names_what_a_morph_turned_into(fresh_scene):
+    with Off():
+        square = Square(color=RED).spawn()
+    text = square.become(Text("I", font_size=300, color=RED, add_to_scene=False))
+    text.wait(0.5)
+    assert inspect_center(Scene.current())[0]["mob"] == f"Text #{text.id}"
+
+
+def test_a_circuits_albedo_is_the_colour_drawn(fresh_scene):
+    """Across a colour grid and a stroke, against the rendered pixels."""
+    with Off():
+        square = Square(
+            color=RED, stroke_color=BLUE, stroke_width=30, grid_width=8, grid_height=5
+        )
+        square.spawn()
+        ramp = torch.linspace(0, 1, square.grid.color.shape[-2]).view(1, -1, 1)
+        square.grid.color = torch.lerp(
+            RED.as_subclass(torch.Tensor), BLUE.as_subclass(torch.Tensor), ramp
+        )
+    square.wait(0.5)
+    captures, image = capture_frame(Scene.current())
+    record = PixelRecord(captures[0])
+    kinds = set()
+    for y in range(record.height):
+        for x in range(record.width):
+            found = record.fragments(x, y)
+            if len(found) != 1 or found[0]["weight"] < 1 - 1e-6:
+                continue
+            border = found[0]["border"]
+            kinds.add("edge" if 0 < border < 1 else "stroke" if border else "fill")
+            assert found[0]["albedo_source"] == "circuit"
+            drawn = [float(v) / 255 for v in image[y, x, :3]]
+            assert found[0]["rgb_srgb"] == pytest.approx(drawn, abs=1.01 / 255)
+    assert kinds >= {"fill", "stroke"}
 
 
 def test_pixel_outside_the_frame_is_refused_not_guessed(fresh_scene):

@@ -25,7 +25,7 @@ import torch
 
 from algan.animation_timeline.animation_contexts import Off
 from algan.animation_timeline.timeline import WIDE_ATTR_MIN_CHANNELS
-from algan.viewer.pixels import mob_label
+from algan.viewer.pixels import mob_label, quoted_words
 
 #: Channel names for the attributes whose layout is fixed and worth naming, so
 #: the panel shows ``opacity 1.0`` rather than the fifth number of a bare list.
@@ -64,6 +64,7 @@ def _describe(mob, *, kind="mob"):
     return {
         "node": node_id(mob),
         "label": mob_label(mob),
+        "words": quoted_words(mob),
         "type": type(mob).__name__,
         "kind": kind,
         "spawned": bool(_is_spawned(mob)),
@@ -201,6 +202,24 @@ def attributes_at(scene, mob, time_seconds=None):
     """
     with materialized(scene, time_seconds):
         return attributes_of(scene, mob)
+
+
+def authored_opacity(scene, mob):
+    """A mob's ``opacity`` times its color's alpha, or ``None`` if they vary over it.
+
+    Read from the timeline as it stands; see :func:`attributes_of`.
+    """
+    product = 1.0
+    for name in ("opacity", "color"):
+        row = _read(scene.timeline_manager, mob, name)
+        if row["value"] is None:
+            # A mob without a color of its own takes nothing away.
+            continue
+        alphas = row["value"][row["shape"][-1] - 1 :: row["shape"][-1]]
+        if row["note"] or max(alphas) - min(alphas) > 1e-6:
+            return None
+        product *= alphas[0]
+    return product
 
 
 def _read(manager, mob, name):

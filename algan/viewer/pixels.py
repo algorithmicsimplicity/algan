@@ -10,12 +10,15 @@ On colour, and what the numbers here do and do not mean:
 * A fragment's **albedo** is the surface's own colour at the hit point, before
   any lighting. It is reproduced here from the same arrays the shading kernel
   fetches from -- per-vertex colours interpolated at the fragment's barycentrics,
-  or the triangle's colour map sampled bilinearly -- so for those two cases the
-  RGB matches what the kernel fetched, exactly.
-* The **opacity** shown against a fragment is the owning Mob's authored opacity
-  at that time, read off the timeline. The fifth lane the colour fetch returns is
-  reported separately as ``material_alpha``: it is faithfully what the kernel
-  reads, but the merge encodes it, so it is not the number a user authored.
+  the triangle's colour map sampled bilinearly, or a Bezier circuit's fill and
+  border grids blended by the share of the pixel in its border -- so in those
+  cases the RGB matches what the kernel fetched, exactly.
+* The **opacity** shown against a fragment is how opaque its Mob was authored to
+  be at that time: the Mob's ``opacity`` times its color's alpha, read off the
+  timeline for a mesh, and off the fetch for a circuit, whose grids hold that
+  product. A mesh's fifth lane is reported separately as ``material_alpha``: it is
+  faithfully what the kernel reads, but the merge encodes it, so it is not the
+  number a user authored.
 * It is **not** the shaded result. The renderer keeps no per-fragment shaded
   colour, and adding one would mean editing a Taichi kernel. So a lit, glossy,
   refractive or shadowed surface contributes something other than its albedo to
@@ -24,18 +27,16 @@ On colour, and what the numbers here do and do not mean:
   composited pixel a viewer reads off the image is display-referred sRGB. Both
   are reported, labelled, rather than one being quietly converted into the other.
 
-Where a fragment's colour cannot be reproduced faithfully -- a Bezier circuit,
-whose colour comes from a per-circuit grid, or a colour map built as interpolated
-endpoints -- the fragment says so rather than reporting a number that looks
-right and is not.
+Where a fragment's colour cannot be reproduced faithfully -- a colour map built
+as interpolated endpoints -- the fragment says so rather than reporting a number
+that looks right and is not.
 
-One gap worth knowing about: **only triangles name their Mob.** A mob that
-builds triangles (``Cube``, ``Polyhedron``, ``Surface``, ``Model3D``) stamps a
-mesh key on its primitive, and the merge now records those keys, so a triangle
-fragment resolves back to the Mob that authored it. A Bezier circuit -- which is
-what ``Square``, ``Circle`` and ``Text`` are made of -- carries no such key, so
-its fragments report their circuit index and no Mob. Closing that gap means
-stamping keys in the 2-D mob builders as well.
+A fragment names two Mobs. ``mob`` is the object the script made -- the ``Text``,
+the ``Sphere`` -- and ``part`` the piece of it that drew this pixel, when that is
+another Mob: a Text's glyphs, say. Both come from the tables the
+object-id compositing pass is built on (:mod:`algan.rendering.pass_identity`),
+which the inspection's render fills, so a Mob that ``become()`` replaced is named
+as the one that took its place, as it is in that pass.
 """
 
 from __future__ import annotations
@@ -43,6 +44,8 @@ from __future__ import annotations
 import struct
 
 import torch
+
+from algan.rendering.pass_identity import auto_owner
 
 #: Flag bits the compaction sets in a sheet's mask word, above the sample bits.
 #: Mirrors ``raster_taichi``'s ``_AA_*_BIT`` definitions.
@@ -88,8 +91,14 @@ class PixelRecord:
     lives in the flat covered-cell list, and which Mob a surface id belongs to.
     """
 
-    def __init__(self, capture, mob_by_id=None):
+    def __init__(self, capture, mob_by_id=None, sources=None):
+        """``sources`` is the render's ``{Mob.id: actor}`` object-id registry.
+
+        ``mob_by_id`` names the Mob behind a mesh key, for a capture made without
+        one.
+        """
         self._c = capture
+        self._sources = sources or {}
         self.width = int(capture["width"])
         self.height = int(capture["height"])
         self.time_start = int(capture["time_start"])
@@ -185,7 +194,9 @@ class PixelRecord:
                 fragment["circuit"] = circuit
                 fragment["border"] = border
             fragment["mesh_id"] = self._mesh_id(ref, frame)
-            fragment.update(self._identify(fragment["mesh_id"]))
+            fragment.update(
+                self._identify(fragment["mesh_id"], fragment.get("circuit"))
+            )
             fragment.update(
                 self._albedo(
                     ref, float(c["sheet_ab"][i, 0]), float(c["sheet_ab"][i, 1]), frame
@@ -214,19 +225,31 @@ class PixelRecord:
             return None
         return int(tri_obj[_row(tri_obj, frame), ref])
 
-    def _identify(self, mesh_id):
-        """Name the Mob a surface belongs to, when the merge recorded one."""
+    def _identify(self, mesh_id, circuit):
+        """Name the Mob that drew a surface or a circuit, and the object it is of."""
         key = self._surface_keys.get(mesh_id)
-        if key is None:
-            return {"mesh_key": None, "mob_id": None, "mob": None}
-        # Every mob stamps ``(kind, mob.id)``; the kind says which builder made
-        # the primitive and is worth showing, the id is what finds the Mob.
-        mob_id = key[1] if isinstance(key, tuple) and len(key) > 1 else None
-        mob = self._mob_by_id.get(mob_id)
+        if circuit is None:
+            table, index = self._c.get("tri_obj_source_ids"), mesh_id
+        else:
+            table, index = self._c.get("circuit_source_ids"), circuit
+        part = None
+        if table is not None and index is not None and 0 <= index < len(table):
+            part = self._sources.get(int(table[index]))
+        if part is not None:
+            mob = auto_owner(part)
+            mob_id = getattr(mob, "id", None)
+        else:
+            # A mob that declares its surface stamps ``(kind, mob.id)``; the kind
+            # says which builder made it, the id is what finds the Mob.
+            mob_id = key[1] if isinstance(key, tuple) and len(key) > 1 else None
+            mob = part = self._mob_by_id.get(mob_id)
         return {
-            "mesh_key": str(key),
+            "mesh_key": None if key is None else str(key),
             "mob_id": mob_id,
             "mob": None if mob is None else mob_label(mob),
+            "words": "" if mob is None else quoted_words(mob),
+            "part_id": getattr(part, "id", None),
+            "part": None if part is mob else mob_label(part),
         }
 
     def _albedo(self, ref, a, b, frame):
@@ -235,6 +258,8 @@ class PixelRecord:
         source = None
         if ref >= 0:
             colour, source = self._triangle_albedo(ref, a, b, frame)
+        else:
+            colour, source = self._circuit_albedo(ref, a, b, frame)
         if colour is None:
             return {
                 "rgb": None,
@@ -256,6 +281,57 @@ class PixelRecord:
             "material_alpha": alpha,
             "albedo_source": source,
         }
+
+    def _circuit_albedo(self, ref, u, v, frame):
+        """Reproduce the kernel's colour fetch for one circuit hit.
+
+        Mirrors ``_sample_circuit_color_blend``: the fill grid and the border
+        grid, each sampled at the plane point ``(u, v)``, averaged by the share
+        of the pixel each has and by their alphas. Glow goes by the share alone.
+        """
+        circuit, border = decode_circuit_ref(ref)
+        fill = self._circuit_grid("circuit_colors", circuit, u, v, frame)
+        edge = self._circuit_grid("circuit_border_colors", circuit, u, v, frame)
+        if fill is None or edge is None:
+            return None, "unavailable"
+        if border <= 0.0:
+            return fill, "circuit"
+        if border >= 1.0:
+            return edge, "circuit"
+        w_edge, w_fill = border * edge[4], (1.0 - border) * fill[4]
+        alpha = w_edge + w_fill
+        rgb = [
+            (w_edge * e + w_fill * f) / max(alpha, 1e-6)
+            for e, f in zip(edge[:3], fill[:3])
+        ]
+        glow = border * edge[3] + (1.0 - border) * fill[3]
+        return [*rgb, glow, alpha], "circuit"
+
+    def _circuit_grid(self, name, circuit, u, v, frame):
+        """One of a circuit's colour grids, bilinearly at a point of its plane.
+
+        Mirrors ``_circuit_texture_color``, ``_M_GRID_W`` through ``_M_TEX + 3``
+        being columns 14 to 19 of ``circuit_meta``.
+        """
+        meta, colours = self._c.get("circuit_meta"), self._c.get(name)
+        if meta is None or colours is None or circuit >= colours.shape[1]:
+            return None
+        row = [float(x) for x in meta[_row(meta, frame), circuit, 14:20]]
+        width, height = row[0], row[1]
+        c1 = 0.5 * (u * row[2] + v * row[3]) + 0.5
+        c2 = 0.5 * (u * row[4] + v * row[5]) + 0.5
+        x = min(max(c2 * height, 0.0), max(height - 1.0, 0.0))
+        y = min(max(c1 * width, 0.0), max(width - 1.0, 0.0))
+        xr, yr = x - x // 1, y - y // 1
+        grid = colours[_row(colours, frame), circuit]
+        colour = torch.zeros(5)
+        for corner in range(4):
+            texel = int(x // 1 + corner % 2 + (y // 1 + corner // 2) * height)
+            weight = (xr if corner % 2 else 1.0 - xr) * (
+                yr if corner // 2 else 1.0 - yr
+            )
+            colour += weight * grid[min(max(texel, 0), grid.shape[0] - 1), :5]
+        return colour.tolist()
 
     def _triangle_albedo(self, prim, a, b, frame):
         """Reproduce the kernel's colour fetch for one triangle hit.
@@ -361,6 +437,13 @@ class PixelRecord:
             0.0,
             float(textures[tc, lut_base + bytes_[3], 1]),
         ]
+
+
+def quoted_words(mob) -> str:
+    """The words a Text, Tex or MathTex shows, shortened and quoted, else ``""``."""
+    from algan.rendering.raytracing.float32_rounding import _quoted_text
+
+    return _quoted_text(mob) if hasattr(mob, "__dict__") else ""
 
 
 def mob_label(mob) -> str:

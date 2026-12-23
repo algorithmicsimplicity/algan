@@ -130,6 +130,7 @@ def test_describe_fields():
     assert d == {
         "node": id(mob),
         "label": "ball (FakeMob #5)",
+        "words": "",
         "type": "FakeMob",
         "kind": "mob",
         "spawned": True,
@@ -138,6 +139,13 @@ def test_describe_fields():
         "num_children": 1,
     }
     assert isinstance(d["lifespan"][0], float)
+
+
+def test_describe_gives_the_words_of_a_text():
+    """The label alone, "Text #7", does not tell two of them apart."""
+    label = FakeMob(4)
+    label.text = "a label with rather more words than fit"
+    assert h._describe(label)["words"] == "'a label with rather more wo...'"
 
 
 def test_describe_without_lifespan_and_unnamed():
