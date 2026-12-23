@@ -40,10 +40,7 @@ _SOFTWARE_FFMPEG_PARAMS = ["-crf", "17", "-preset", "slower"]
 #: Hardware encoding through NVIDIA's NVENC engine. Constant-quality VBR at
 #: CQ 19 lands visually close to the software pair's CRF 17 at a fraction of
 #: the CPU cost. moviepy's writer inserts its own ``-preset medium`` before
-#: these, which these later options override (FFmpeg takes the last spelling),
-#: and appends a trailing ``-pix_fmt yuv420p``-class option for even-sized
-#: frames after them; FFmpeg then warns and auto-selects ``yuv420p``, so no
-#: pixel-format or size flag here contradicts what the writer builds.
+#: these, which these later options override (FFmpeg takes the last spelling).
 _NVENC_CODEC = "h264_nvenc"
 _NVENC_FFMPEG_PARAMS = [
     "-preset",
@@ -63,6 +60,12 @@ _NVENC_FFMPEG_PARAMS = [
 #: Rate-control flags that only mean something to x264. Found in caller
 #: parameters they are honoured by staying on the software encoder.
 _X264_ONLY_FLAGS = ("-preset", "-crf")
+
+#: Codecs whose files are meant to be played, by part of the FFmpeg encoder's
+#: name. The writer pipes RGB in, and told nothing these encoders keep it RGB
+#: (or 4:4:4): a file VLC plays and browsers, QuickTime and phones do not.
+#: :func:`bt709_output` asks for 4:2:0 where H.264 is written.
+_PLAYBACK_CODECS = ("x265", "hevc", "h265", "av1", "vp9")
 
 #: The smallest frame NVENC is asked to encode. The hardware's documented H.264
 #: floor is 145x49 on current parts and a 64x64 canary fails outright; a
@@ -117,8 +120,9 @@ def select_video_encoder(
 ) -> tuple[str | None, list[str] | None]:
     """Pick the codec and FFmpeg parameters a ``save_video`` render encodes with.
 
-    An explicit ``codec`` wins verbatim. Transparent output is untouched.
-    Otherwise the ``ALGAN_VIDEO_ENCODER`` environment variable decides:
+    An explicit ``codec`` wins verbatim; only parameters the caller left out
+    are filled in (:func:`_explicit_codec_params`). Transparent output is
+    untouched. Otherwise the ``ALGAN_VIDEO_ENCODER`` environment variable decides:
     ``auto`` (the default) picks ``h264_nvenc`` when some FFmpeg binary on
     the machine can drive it and software encoding otherwise, ``nvenc``
     forces hardware encoding, and ``software`` reproduces the historical
@@ -149,10 +153,12 @@ def select_video_encoder(
         ``_NVENC_MIN_RESOLUTION`` or with an odd side is encoded in software
         whatever the mode says. ``None`` skips the check.
     """
-    # An explicit codec is the caller's decision, whatever it says, and
-    # transparent output (.mov/.png) keeps today's behaviour untouched.
-    if codec is not None or transparent:
+    # Transparent output (.mov/.png) keeps today's behaviour untouched, and an
+    # explicit codec is the caller's decision, whatever it says.
+    if transparent:
         return codec, ffmpeg_params
+    if codec is not None:
+        return codec, _explicit_codec_params(codec, ffmpeg_params, resolution)
 
     # Parameters without a codec are the caller's own quality control. The
     # two flags above are x264-specific -- h264_nvenc either rejects them or
@@ -174,6 +180,97 @@ def select_video_encoder(
     if ffmpeg_params is None:
         return _SOFTWARE_CODEC, list(_SOFTWARE_FFMPEG_PARAMS)
     return _SOFTWARE_CODEC, list(ffmpeg_params)
+
+
+def _explicit_codec_params(codec, ffmpeg_params, resolution):
+    """The FFmpeg parameters for a codec the caller named, or None for defaults.
+
+    Without any of the caller's, an NVENC encoder gets NVENC's: the defaults
+    after this are x264's, and ``-preset slower`` made every render with
+    ``codec="h264_nvenc"`` fail. A codec for playback is asked for 4:2:0, unless
+    the caller names a pixel format or a side is odd, which 4:2:0 cannot hold.
+    """
+    if ffmpeg_params is None and codec.endswith("_nvenc"):
+        ffmpeg_params = list(_NVENC_FFMPEG_PARAMS)
+        if resolution is not None and any(side % 2 for side in resolution):
+            del ffmpeg_params[-2:]
+        return ffmpeg_params
+    if (
+        not any(name in codec for name in _PLAYBACK_CODECS)
+        or (ffmpeg_params is not None and "-pix_fmt" in map(str, ffmpeg_params))
+        or resolution is None
+        or any(side % 2 for side in resolution)
+    ):
+        return ffmpeg_params
+    if ffmpeg_params is None:
+        ffmpeg_params = _SOFTWARE_FFMPEG_PARAMS
+    return [*ffmpeg_params, "-pix_fmt", "yuv420p"]
+
+
+#: Options that already say how colours are to be stored, or that would replace
+#: the filter :func:`bt709_output` adds.
+_COLOR_OPTIONS = (
+    "-vf",
+    "-filter",
+    "-filter:v",
+    "-filter_complex",
+    "-lavfi",
+    "-colorspace",
+    "-color_primaries",
+    "-color_trc",
+    "-color_range",
+    "-c:v",
+    "-vcodec",
+    "-codec:v",
+)
+
+
+def bt709_output(codec, ffmpeg_params, resolution):
+    """Have YUV video stored as BT.709, and labelled so.
+
+    Frames are piped to FFmpeg as RGB, and unless told otherwise it converts them
+    with the BT.601 matrix and (for x264) does not say so. A player takes an HD
+    video that says nothing for BT.709, which showed every colour a little off:
+    ``#E04020`` as ``#ED4D1B``.
+
+    The encoder is named within the parameters because moviepy's writer ends the
+    command of one it recognises with ``-pix_fmt yuva420p``, over any format
+    asked for. NVENC does not take that one and was given ``bgra`` instead,
+    which it converts itself, as BT.601 whatever the file says.
+
+    Parameters
+    ----------
+    codec, ffmpeg_params
+        What the video is to be encoded with.
+    resolution
+        The video's ``(width, height)`` in pixels.
+
+    Returns
+    -------
+    tuple
+        ``(codec, ffmpeg_params)`` for the writer: the same ones for a codec that
+        stores RGB, or when the caller's parameters deal with colour themselves.
+    """
+    params = [str(param) for param in ffmpeg_params or ()]
+    pixel_format = None
+    if "-pix_fmt" in params:
+        last = len(params) - params[::-1].index("-pix_fmt")
+        pixel_format = params[last] if last < len(params) else None
+    elif codec in (_SOFTWARE_CODEC, _NVENC_CODEC):
+        odd = any(side % 2 for side in resolution)
+        pixel_format = "yuv444p" if odd else "yuv420p"
+        params += ["-pix_fmt", pixel_format]
+    if (
+        pixel_format is None
+        or not pixel_format.startswith(("yuv4", "yuva4", "nv12", "p010"))
+        or any(option in params for option in _COLOR_OPTIONS)
+    ):
+        return codec, ffmpeg_params
+    filters = (
+        f"scale=out_color_matrix=bt709:out_range=tv,format={pixel_format},"
+        "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"
+    )
+    return "rawvideo", ["-c:v", codec, *params, "-vf", filters]
 
 
 def _resolve_encoder_mode() -> str:

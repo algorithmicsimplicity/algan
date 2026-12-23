@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import subprocess
 from types import SimpleNamespace
 
+import imageio_ffmpeg
+import numpy as np
 import pytest
 
 from algan.utils import video_encoding
+from algan.utils.algan_utils import get_file_writer
 from algan.utils.video_encoding import select_video_encoder
 
 SOFTWARE_PAIR = ("libx264", ["-crf", "17", "-preset", "slower"])
@@ -114,6 +118,34 @@ def test_nvenc_mode_forces_h264_nvenc_without_probing(monkeypatch):
     # Forced mode trusts the caller; the unusable probe above proves it
     # never consulted the probe.
     assert calls == []
+
+
+@pytest.mark.parametrize("codec", ["libx265", "hevc_nvenc", "libaom-av1", "libvpx-vp9"])
+def test_a_named_playback_codec_is_asked_for_the_format_players_decode(codec):
+    """They kept the RGB they were piped, which only VLC and ffplay play."""
+
+    def pixel_format(params, resolution=(320, 180)):
+        chosen, params = video_encoding.select_video_encoder(
+            codec, params, False, resolution
+        )
+        assert chosen == codec
+        return params[params.index("-pix_fmt") + 1] if "-pix_fmt" in params else None
+
+    assert pixel_format(None) == "yuv420p"
+    assert pixel_format(["-crf", "30"]) == "yuv420p"
+    # The caller's own choice stands, and 4:2:0 has no odd sizes.
+    assert pixel_format(["-pix_fmt", "yuv444p"]) == "yuv444p"
+    assert pixel_format(["-crf", "30"], (321, 180)) is None
+
+
+@pytest.mark.parametrize("codec", ["h264_nvenc", "hevc_nvenc"])
+def test_a_named_nvenc_codec_is_not_given_x264s_defaults(codec):
+    """NVENC has no ``-preset slower``, so naming it always failed."""
+    _, params = video_encoding.select_video_encoder(codec, None, False, (1280, 720))
+    assert params == video_encoding._NVENC_FFMPEG_PARAMS
+    assert "slower" not in params
+    _, params = video_encoding.select_video_encoder(codec, ["-cq", "30"], False)
+    assert params == ["-cq", "30"]
 
 
 def test_explicit_codec_passes_through_untouched(monkeypatch):
@@ -338,3 +370,56 @@ def test_unset_ffmpeg_binary_leaves_the_existing_resolution_alone():
         assert "/opt/custom/ffmpeg" not in video_encoding._candidate_binaries()
     finally:
         SETTINGS.paths.set(ffmpeg_binary=previous)
+
+
+@pytest.mark.parametrize(
+    ("codec", "params", "stored"),
+    [
+        ("libx264", ["-crf", "5", "-preset", "fast"], "yuv420p"),
+        ("libx264", ["-crf", "5", "-pix_fmt", "yuv444p"], "yuv444p"),
+        ("libvpx-vp9", ["-crf", "5", "-b:v", "0", "-pix_fmt", "yuv420p"], "yuv420p"),
+    ],
+)
+def test_video_is_stored_and_labelled_as_bt709(tmp_path, codec, params, stored):
+    """HD players take a video that says nothing for BT.709, and it was BT.601:
+    every colour played back a little off.
+    """
+    binary = imageio_ffmpeg.get_ffmpeg_exe()
+    path = tmp_path / "clip.mkv"
+    color = (224, 64, 32)
+    frame = np.full((64, 96, 3), color, dtype=np.uint8)
+    writer = get_file_writer(str(path), (96, 64), codec, 10, False, params, None, "mp3")
+    for _ in range(3):
+        writer.write_frame(frame)
+    writer.close()
+
+    described = subprocess.run(
+        [binary, "-hide_banner", "-i", str(path)], capture_output=True, text=True
+    ).stderr
+    assert f"{stored}(tv, bt709" in described
+
+    def decoded_as(matrix):
+        filters = f"scale=in_color_matrix={matrix}:in_range=tv:out_range=pc"
+        raw = subprocess.run(
+            [binary, "-v", "error", "-i", str(path), "-frames:v", "1"]
+            + ["-vf", f"{filters},format=rgb24", "-f", "rawvideo", "-"],
+            capture_output=True,
+            check=True,
+        ).stdout
+        return np.frombuffer(raw, np.uint8).reshape(64, 96, 3)[32, 48].astype(int)
+
+    assert np.abs(decoded_as("bt709") - color).max() <= 4
+    assert np.abs(decoded_as("bt601") - color).max() > 8
+
+
+def test_rgb_video_and_the_callers_own_color_options_are_left_alone():
+    size = (320, 180)
+    for codec, params in (
+        ("libx264rgb", ["-crf", "0"]),
+        ("png", []),
+        ("gif", ["-vf", "palettegen"]),
+        ("libx264", ["-colorspace", "bt2020nc"]),
+        ("libx264", ["-vf", "hflip"]),
+        ("hevc_nvenc", ["-pix_fmt", "gbrp"]),
+    ):
+        assert video_encoding.bt709_output(codec, params, size) == (codec, params)

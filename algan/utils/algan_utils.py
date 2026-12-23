@@ -45,6 +45,7 @@ from algan.rendering.camera import Camera
 from algan.settings import SETTINGS
 from algan.utils.video_encoding import (
     _software_ffmpeg_binary,
+    bt709_output,
     check_codec_is_available,
     override_moviepy_ffmpeg_binary,
     resolve_encode_binary,
@@ -168,6 +169,7 @@ def get_file_writer(
     )
 
     _warn_if_h264_cannot_be_420(video_settings_resolution, codec, ffmpeg_params)
+    codec, ffmpeg_params = bt709_output(codec, ffmpeg_params, video_settings_resolution)
     return FFMPEG_VideoWriter(
         filename=temp_file_path,
         size=video_settings_resolution,
