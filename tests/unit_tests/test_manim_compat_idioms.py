@@ -350,3 +350,39 @@ def test_every_manim_name_hint_names_something_that_exists():
                         name,
                         called,
                     )
+
+
+def _flat(u, v):
+    return np.array([u, v, 0.0])
+
+
+def _swirl(point):
+    return np.array([point[1], -point[0], 0.0])
+
+
+_FIELD = {"x_range": [-1, 1, 1], "y_range": [-1, 1, 1]}
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda: mn.Surface(_flat, checkerboard_colors=False, resolution=2),
+        lambda: mn.Cone(checkerboard_colors=False),
+    ],
+)
+def test_a_surface_can_have_no_checkerboard(make):
+    """REGRESSION. ``False`` was read as a color, and refused as one."""
+    assert make().manim_mobject.checkerboard_colors is False
+
+
+@pytest.mark.parametrize("cls", [mn.ArrowVectorField, mn.StreamLines])
+def test_a_vector_fields_color_range_is_numbers(cls):
+    """REGRESSION. Having "color" in their names, 0 and 2 became hex colors."""
+    cls(_swirl, min_color_scheme_value=0, max_color_scheme_value=2, **_FIELD)
+
+
+def test_several_colors_are_still_read_as_colors():
+    surface = mn.Surface(_flat, checkerboard_colors=[RED, "#58C4DD"], resolution=2)
+    names = [str(color) for color in surface.manim_mobject.checkerboard_colors]
+    assert names == ["#FC6255", "#58C4DD"]
+    mn.ArrowVectorField(_swirl, colors=[RED, BLUE], **_FIELD)
