@@ -597,9 +597,15 @@ def test_a_removal_the_rescale_does_not_change_keeps_its_recording():
             (id(edit), edit.values.clone())
             for edit in timeline.attr_to_timeline["location"].edits
         ]
-        authored = timeline.attr_to_timeline["location"].current_state.clone()
+        # Only the rows in use: the buffer's spare ones are uninitialized memory,
+        # which can hold a NaN, and that equals nothing.
+        used = timeline.attr_to_timeline["location"].pointer
+        authored = timeline.attr_to_timeline["location"].current_state[:, :used].clone()
     kept = timeline.attr_to_timeline["location"].edits
     assert [id(edit) for edit in kept] == [identity for identity, _ in edits]
     for edit, (_, values) in zip(kept, edits):
         assert torch.equal(edit.values, values)
-    assert torch.equal(timeline.attr_to_timeline["location"].current_state, authored)
+    assert timeline.attr_to_timeline["location"].pointer == used
+    assert torch.equal(
+        timeline.attr_to_timeline["location"].current_state[:, :used], authored
+    )

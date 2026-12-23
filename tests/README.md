@@ -427,11 +427,11 @@ and why it contains no `Surface` geometry.
 ## Baseline status and renderer changes
 
 `tests/baselines.json` is the current inventory of published heavy-baseline keys,
-asset names and digests. Since the 2026-11-27 CUDA rebaseline (full renders and
-path-traced, made on an RTX 5080 under Windows) it points to
-`baselines-2026-11-27`, which carries the CPU archives forward unchanged from
-`baselines-2026-09-27`; that tag is provenance, not a recommendation to overwrite
-an existing baseline release.
+asset names and digests. Since the 2026-12-24 CUDA rebaseline (two full-render
+scenes, made on an RTX 5080 under Windows) it points to `baselines-2026-12-24`,
+which carries the CUDA path-traced archive forward unchanged from
+`baselines-2026-11-27` and the CPU ones from `baselines-2026-09-27`; those tags are
+provenance, not a recommendation to overwrite an existing baseline release.
 
 Older notes declared all devices out of date after winding and sampler changes.
 Those blanket claims are no longer a useful status check: the manifest and local
