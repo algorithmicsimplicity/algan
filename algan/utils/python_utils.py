@@ -1,8 +1,10 @@
-"""Small pure-Python helpers with no torch dependency.
+"""Small helpers for plain Python values.
 
 ``traverse`` flattens arbitrarily nested iterables into a flat sequence, which is
 what lets Algan's constructors accept ``Group([a, [b, c], d])`` as readily as a
-flat list.
+flat list. A tensor is one of its leaves, which is all this module needs torch for.
+
+``integer_or_none`` accepts an integer of any library's kind as a Python int.
 
 ``callable_signature`` reads a function's parameters the way
 ``inspect.signature`` does, without evaluating its annotations.
