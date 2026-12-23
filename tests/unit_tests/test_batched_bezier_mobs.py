@@ -6,6 +6,7 @@ import torch
 
 from algan.animation_timeline.animation_contexts import Off
 from algan.constants.color import BLUE, GREEN, RED, WHITE, YELLOW
+from algan.errors import AlganConfigurationError
 from algan.mobs.bezier_circuit import BezierCircuitCubic
 from algan.mobs.text import Tex, Text, TexTriangulated, TextTriangulated
 from algan.mobs.triangulated_bezier_circuit import TriangulatedBezierCircuit
@@ -310,3 +311,26 @@ def test_text_geometry_variants_are_public_and_distinct():
     assert Tex.triangulated is False
     assert TextTriangulated.triangulated is True
     assert TexTriangulated.triangulated is True
+
+
+def test_a_path_that_encloses_nothing_keeps_its_place_in_the_batch():
+    """Its tiling is empty, which used to fail the whole batch in ``torch.cat``."""
+    SceneManager.reset()
+    point = torch.full((4, 1, 3), 7.0)
+    batch = TriangulatedBezierCircuit(
+        [_square(0.0), point, _square(3.0)], add_to_scene=False
+    )
+    alone = TriangulatedBezierCircuit([_square(3.0)], add_to_scene=False)
+
+    assert batch.parent_batch_sizes.tolist() == [3]
+    torch.testing.assert_close(batch.location[0, 1], torch.tensor([7.0, 7.0, 0.0]))
+    assert torch.equal(batch.location[0, 2], alone.location[0, 0])
+    corners = batch.tiles.children[0].corners.location[0].reshape(-1, 3, 3)
+    empty = corners[(corners[:, 0, 0] - 7.0).abs() < 1e-3]
+    assert len(empty) == 1
+    assert (empty == empty[:, :1]).all(), "the stand-in triangle has an area"
+
+
+def test_a_triangulated_circuit_needs_a_path():
+    with pytest.raises(AlganConfigurationError, match="at least one path"):
+        TriangulatedBezierCircuit([])

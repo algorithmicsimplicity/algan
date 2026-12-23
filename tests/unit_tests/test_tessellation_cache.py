@@ -227,3 +227,26 @@ def test_an_entry_is_published_whole(isolated_tessellation_cache, monkeypatch):
     assert entries
     assert not entries & set(written), "torch.save wrote to the entry's final name"
     assert not list(isolated_tessellation_cache.glob("*.partial"))
+
+
+class _RunsCodeWhenUnpickled:
+    def __init__(self, marker):
+        self.marker = marker
+
+    def __reduce__(self):
+        return os.mkdir, (self.marker,)
+
+
+def test_a_cache_entry_cannot_run_code(isolated_tessellation_cache, monkeypatch):
+    """Whatever PyTorch's default is, which was to unpickle anything before 2.6."""
+    # How a newer PyTorch is given that default. It yields to a caller that
+    # passes ``weights_only`` itself.
+    monkeypatch.setenv("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", "1")
+    isolated_tessellation_cache.mkdir()
+    entry = isolated_tessellation_cache / "entry.txt"
+    marker = isolated_tessellation_cache / "ran"
+    torch.save(_RunsCodeWhenUnpickled(os.fspath(marker)), entry)
+
+    assert tbc._load_tessellation(os.fspath(entry)) is None
+    assert not marker.exists(), "the cache entry ran its own code"
+    assert not entry.exists(), "the unreadable entry was kept"
