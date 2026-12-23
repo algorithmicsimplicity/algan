@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import threading
 import warnings
+from collections import OrderedDict
 
 import numpy as np
 import torch
@@ -293,7 +294,13 @@ def _freeze_resolution_cache_value(value):
     return value
 
 
-_grid_triangle_indices_cache = {}
+#: Most memory the cached index tables may hold: about 35 of them at the default
+#: maximum grid resolution. A warm daemon draws one scene after another and would
+#: otherwise keep a table for every grid size it had ever met. Building one again
+#: costs less than the gather it is for.
+_GRID_TRIANGLE_INDICES_CACHE_BYTES = 64 * 1024 * 1024
+_grid_triangle_indices_cache: OrderedDict[tuple, torch.Tensor] = OrderedDict()
+_grid_triangle_indices_lock = threading.Lock()
 
 
 def get_grid_to_triangle_indices(
@@ -302,7 +309,8 @@ def get_grid_to_triangle_indices(
     """Internal: get the vertex indices that split a grid into triangles.
 
     Each grid cell becomes two triangles. The result is cached per grid shape and
-    device, since surfaces of the same resolution all share it.
+    device, since surfaces of the same resolution all share it; the least
+    recently used are dropped past ``_GRID_TRIANGLE_INDICES_CACHE_BYTES``.
 
     Parameters
     ----------
@@ -325,7 +333,11 @@ def get_grid_to_triangle_indices(
         ``[(W-1) * (H-1) * 2, 3]`` -- minus ``W-1`` triangles per welded pole.
     """
     cache_key = (grid_width, grid_height, device, weld)
-    if cache_key not in _grid_triangle_indices_cache:
+    with _grid_triangle_indices_lock:
+        indices = _grid_triangle_indices_cache.get(cache_key)
+        if indices is not None:
+            _grid_triangle_indices_cache.move_to_end(cache_key)
+    if indices is None:
         W, H = grid_width, grid_height
         wrap_x, pole_lo, pole_hi = weld
         i_indices = torch.arange(W - 1, device=device).unsqueeze(1).expand(-1, H - 1)
@@ -394,8 +406,13 @@ def get_grid_to_triangle_indices(
             if pole_hi:
                 keep[:, H - 2, 1] = False
             stacked = stacked[keep]
-        _grid_triangle_indices_cache[cache_key] = stacked.reshape(-1)
-    return _grid_triangle_indices_cache[cache_key]
+        indices = stacked.reshape(-1)
+        with _grid_triangle_indices_lock:
+            _grid_triangle_indices_cache[cache_key] = indices
+            held = sum(table.nbytes for table in _grid_triangle_indices_cache.values())
+            while held > _GRID_TRIANGLE_INDICES_CACHE_BYTES:
+                held -= _grid_triangle_indices_cache.popitem(last=False)[1].nbytes
+    return indices
 
 
 #: Tolerance for deciding a grid wraps or collapses. The same 1e-4 the normal

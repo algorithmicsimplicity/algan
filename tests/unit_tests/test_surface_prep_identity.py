@@ -9,6 +9,7 @@ six shifted views instead of an index gather. Neither may move a bit.
 from __future__ import annotations
 
 import math
+from collections import OrderedDict
 
 import pytest
 import torch
@@ -114,3 +115,38 @@ def test_unwelded_soup_matches_the_index_gather(grid, flip):
     colors = torch.rand(*grid.shape[:-1], 5)
     reference = colors.reshape(*colors.shape[:-3], width * height, 5)[..., indices, :]
     assert torch.equal(grid_to_triangle_vertices(colors), reference)
+
+
+def test_cached_grid_indices_are_bounded_and_the_oldest_go_first(monkeypatch):
+    """A warm daemon kept a table for every grid size it had ever drawn."""
+    device = torch.device("cpu")
+    monkeypatch.setattr(surface_module, "_grid_triangle_indices_cache", OrderedDict())
+    first = get_grid_to_triangle_indices(20, 20, device)
+    monkeypatch.setattr(
+        surface_module,
+        "_GRID_TRIANGLE_INDICES_CACHE_BYTES",
+        3 * first.nbytes,
+        raising=False,
+    )
+    second = get_grid_to_triangle_indices(19, 20, device)
+    assert get_grid_to_triangle_indices(20, 20, device) is first
+    for width in (18, 17):
+        get_grid_to_triangle_indices(width, 20, device)
+    cache = surface_module._grid_triangle_indices_cache
+    assert sum(table.nbytes for table in cache.values()) <= 3 * first.nbytes
+    # Used since, so it outlived the one that was not, which is built again.
+    assert get_grid_to_triangle_indices(20, 20, device) is first
+    again = get_grid_to_triangle_indices(19, 20, device)
+    assert again is not second
+    assert torch.equal(again, second)
+
+
+def test_grid_indices_larger_than_the_cache_are_built_and_not_kept(monkeypatch):
+    device = torch.device("cpu")
+    expected = get_grid_to_triangle_indices(12, 9, device)
+    monkeypatch.setattr(surface_module, "_grid_triangle_indices_cache", OrderedDict())
+    monkeypatch.setattr(
+        surface_module, "_GRID_TRIANGLE_INDICES_CACHE_BYTES", 1, raising=False
+    )
+    assert torch.equal(get_grid_to_triangle_indices(12, 9, device), expected)
+    assert not surface_module._grid_triangle_indices_cache
