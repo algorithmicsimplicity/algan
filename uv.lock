@@ -172,7 +172,7 @@ requires-dist = [
     { name = "torchaudio", marker = "extra == 'audio'", specifier = ">=2.0.0" },
     { name = "tqdm", specifier = ">=4.51.0" },
     { name = "transformers", marker = "extra == 'audio'", specifier = ">=4.30.0" },
-    { name = "trimesh", specifier = ">=4.0.0" },
+    { name = "trimesh", specifier = ">=5.0.0" },
     { name = "typing-extensions", specifier = ">=4.12.0" },
     { name = "typst", marker = "extra == 'typst'", specifier = ">=0.14" },
 ]
