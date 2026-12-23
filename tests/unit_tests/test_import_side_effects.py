@@ -73,6 +73,18 @@ def test_the_import_says_nothing_at_info():
     assert result.stderr == ""
 
 
+def test_the_import_leaves_scipy_and_networkx_for_when_they_are_needed():
+    """Together they were a seventh of the import, for one rotation matrix and
+    for ``Graph``.
+    """
+    result = _fresh_python(
+        "import algan, sys\n"
+        "print([name for name in ('scipy', 'networkx') if name in sys.modules])\n"
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "[]"
+
+
 def test_the_import_is_quiet_without_ffmpeg_on_path():
     """No dependency may probe PATH for ffmpeg while it is being imported.
 

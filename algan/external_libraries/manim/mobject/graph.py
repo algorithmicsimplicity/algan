@@ -13,16 +13,21 @@ from copy import copy
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 from .._compat import Self
 
-import networkx as nx
 import numpy as np
 
+from .._compat import LazyModule
+
 if TYPE_CHECKING:
+    import networkx as nx
+
     from .._compat import TypeAlias
 
     from ..scene.scene import Scene
     from ..typing import Point3D, Point3DLike
 
     NxGraph: TypeAlias = nx.classes.graph.Graph | nx.classes.digraph.DiGraph
+else:
+    nx = LazyModule("networkx")
 
 from ..animation.composition import AnimationGroup
 from ..animation.creation import Create, Uncreate
@@ -428,16 +433,21 @@ LayoutName = Literal[
     "tree",
 ]
 
+def _networkx_layout(name: str) -> LayoutFunction:
+    """The layout networkx has under ``name``, looked up when it is used."""
+    return lambda graph, **kwargs: getattr(nx.layout, name)(graph, **kwargs)
+
+
 _layouts: dict[LayoutName, LayoutFunction] = {
-    "circular": cast(LayoutFunction, nx.layout.circular_layout),
-    "kamada_kawai": cast(LayoutFunction, nx.layout.kamada_kawai_layout),
+    "circular": _networkx_layout("circular_layout"),
+    "kamada_kawai": _networkx_layout("kamada_kawai_layout"),
     "partite": cast(LayoutFunction, _partite_layout),
-    "planar": cast(LayoutFunction, nx.layout.planar_layout),
+    "planar": _networkx_layout("planar_layout"),
     "random": cast(LayoutFunction, _random_layout),
-    "shell": cast(LayoutFunction, nx.layout.shell_layout),
-    "spectral": cast(LayoutFunction, nx.layout.spectral_layout),
-    "spiral": cast(LayoutFunction, nx.layout.spiral_layout),
-    "spring": cast(LayoutFunction, nx.layout.spring_layout),
+    "shell": _networkx_layout("shell_layout"),
+    "spectral": _networkx_layout("spectral_layout"),
+    "spiral": _networkx_layout("spiral_layout"),
+    "spring": _networkx_layout("spring_layout"),
     "tree": cast(LayoutFunction, _tree_layout),
 }
 
