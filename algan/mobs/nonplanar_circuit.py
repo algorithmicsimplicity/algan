@@ -112,6 +112,15 @@ STRAIGHTNESS_TOLERANCE = 0.02
 #: dead-straight path is not distorted by any run length.
 MAX_STROKE_RUN_SEGMENTS = 64
 
+#: The most pieces :func:`bent_stroke_plan` cuts one cubic into. A cubic bends
+#: through no more than about a full turn, which this leaves in arcs of 22
+#: degrees at worst.
+MAX_BENT_CUBIC_PIECES = 16
+
+#: How far a path has to leave its plane, as a fraction of its size, for its
+#: stroke to face the camera all along (:func:`_own_plane`).
+FULLY_BENT = 0.15
+
 #: Render tolerance for the PN patches a filled non-planar circuit becomes, in
 #: output pixels at the renderer's reference frame height. Twice a Surface's,
 #: because a circuit's patches carry no curvature of their own to resolve.
@@ -149,6 +158,8 @@ class NonPlanarPlan:
         "subpath_corner_counts",
         "tri_index",
         "sagitta",
+        "pieces",
+        "only_where_bent",
     )
 
     def __init__(
@@ -163,6 +174,8 @@ class NonPlanarPlan:
         subpath_corner_counts=None,
         tri_index=None,
         sagitta=0.0,
+        pieces=1,
+        only_where_bent=False,
     ):
         self.mode = mode
         self.run_starts = run_starts
@@ -174,6 +187,12 @@ class NonPlanarPlan:
         self.subpath_corner_counts = subpath_corner_counts
         self.tri_index = tri_index
         self.sagitta = float(sagitta)
+        #: How many equal pieces each cubic is cut into before it is drawn. The
+        #: runs above count pieces.
+        self.pieces = int(pieces)
+        #: Whether the plan is only for the frames that take the circuit out of
+        #: its plane (:func:`bent_frames`), and the others draw it as one circuit.
+        self.only_where_bent = bool(only_where_bent)
 
     @property
     def num_runs(self):
@@ -381,6 +400,128 @@ def _runs_from_capacity(capacity, start, count):
         runs.append((start + offset, max(length, 1)))
         offset += max(length, 1)
     return runs
+
+
+def cut_cubics(cubics, pieces):
+    """Each cubic of ``[..., S, 4, 3]`` as ``pieces`` cubics tracing the same curve."""
+    if pieces == 1:
+        return cubics
+    ends = torch.arange(pieces + 1, dtype=torch.float64) / pieces
+    start, end = ends[:-1], ends[1:]
+    # The cubic's polar form: a piece's control points are its values at the
+    # piece's two ends, taken three at a time.
+    weights = []
+    for u, v, w in (
+        (start, start, start),
+        (start, start, end),
+        (start, end, end),
+        (end, end, end),
+    ):
+        a, b, c = 1 - u, 1 - v, 1 - w
+        weights.append(
+            torch.stack(
+                (
+                    a * b * c,
+                    u * b * c + a * v * c + a * b * w,
+                    u * v * c + u * b * w + a * v * w,
+                    u * v * w,
+                ),
+                -1,
+            )
+        )
+    weights = torch.stack(weights, 1).to(cubics)
+    return (weights @ cubics.unsqueeze(-3)).flatten(-4, -3)
+
+
+def bent_stroke_plan(poses):
+    """The ``stroke`` plan for a path that an animation takes through ``poses``.
+
+    ``poses`` is ``[P, 4 * S, 3]``. :func:`classify_circuit` judges a path by
+    the shape it is built in, and has nothing to say about one that is flat then
+    and bent later, or that is bent within some other plane than its own. Its
+    cubics may also be few and long, a whole ``Line`` being one, and each is
+    drawn flat, so they are cut until every piece is nearly straight in every
+    pose.
+    """
+    if not nonplanar_circuits_enabled():
+        return None
+    poses = poses.detach().to(torch.float32).cpu().reshape(poses.shape[0], -1, 4, 3)
+    pieces = 1
+    while True:
+        cut = [cut_cubics(pose, pieces).reshape(-1, 3) for pose in poses]
+        starts = torch.arange(cut[0].shape[0] // 4) * 4
+        straight = all(
+            bool(
+                (
+                    _eigen_ratios(_window_covariances(points, starts, starts + 4), 1)
+                    <= STRAIGHTNESS_TOLERANCE
+                ).all()
+            )
+            for points in cut
+        )
+        if straight or pieces >= MAX_BENT_CUBIC_PIECES:
+            break
+        pieces *= 2
+    subpaths = subpath_bounds(cut[0].reshape(-1, 4, 3))
+    ends = torch.repeat_interleave(
+        torch.tensor([(start + count) * 4 for start, count in subpaths]),
+        torch.tensor([count for _, count in subpaths]),
+    )
+    capacity = torch.stack(
+        [_straight_run_capacity(points, ends) for points in cut]
+    ).amin(0)
+    runs = [
+        run
+        for start, count in subpaths
+        for run in _runs_from_capacity(capacity, start, count)
+    ]
+    return NonPlanarPlan(
+        "stroke",
+        torch.tensor([run[0] for run in runs], dtype=torch.long),
+        torch.tensor([run[1] for run in runs], dtype=torch.long),
+        pieces=pieces,
+        # The pieces are circuits of their own, and overlap where they join. A
+        # see-through stroke shows that, so a flat one is not cut up.
+        only_where_bent=True,
+    )
+
+
+def _bend(circuit, x):
+    """How far each member of ``circuit`` leaves its plane, ``[T, M]``.
+
+    ``x`` is ``[T, S, 4, 3]``, and the answer a fraction of the member's size.
+    """
+    points = x.reshape(x.shape[0], -1, 3)
+    location = circuit.location.as_subclass(torch.Tensor)
+    normal = F.normalize(circuit.basis.as_subclass(torch.Tensor)[..., 6:], p=2, dim=-1)
+    member_of = member_of_segment(circuit, x.shape[1], x.device).repeat_interleave(4)
+    about = points - location[:, member_of]
+    height = (about * normal[:, member_of]).sum(-1)
+    totals = x.new_zeros((x.shape[0], location.shape[-2], 2)).index_add(
+        1, member_of, torch.stack((height.square(), about.square().sum(-1)), -1)
+    )
+    return (totals[..., 0] / (totals[..., 1] + 1e-12)).sqrt()
+
+
+def bent_frames(circuit, x):
+    """Which frames of ``x`` (``[T, S, 4, 3]``) leave the plane of ``circuit``."""
+    return (_bend(circuit, x) > PLANARITY_TOLERANCE).any(-1)
+
+
+def _own_plane(circuit, x, plan):
+    """``(normal, weight)`` of ``circuit``'s own plane for each run of a bent path.
+
+    A flat stroke lies in the plane of its shape, and is thin where that is seen
+    from the side; the runs of a path out of any plane are turned to face the
+    camera, at full width. A path that starts to bend goes from the one to the
+    other as it does, rather than all at once.
+    """
+    members = member_of_segment(circuit, x.shape[1], x.device)
+    run_member = members[plan.run_starts.to(x.device)]
+    away = (_bend(circuit, x) / FULLY_BENT).clamp(0.0, 1.0)
+    weight = 1 - away * away * (3 - 2 * away)
+    normal = F.normalize(circuit.basis.as_subclass(torch.Tensor)[..., 6:], p=2, dim=-1)
+    return normal[:, run_member], weight[:, run_member].unsqueeze(-1)
 
 
 def _subpath_corners(corners, start, count):
@@ -642,7 +783,7 @@ def run_segment_topology(plan, device):
     return segments, next_local - local, segment_run
 
 
-def run_planes(x, plan, eye=None, projection=None):
+def run_planes(x, plan, eye=None, projection=None, own_plane=None):
     """Centre and frame of each stroke run's plane, per frame.
 
     ``x`` is ``[T, S, 4, 3]``; ``eye`` is the camera position ``[T, 1, 3]``,
@@ -666,7 +807,8 @@ def run_planes(x, plan, eye=None, projection=None):
     orthographic camera points along its forward axis for every run.
 
     Without a camera -- a primitive built outside a render loop -- each run
-    falls back to its own best-fit plane.
+    falls back to its own best-fit plane. ``own_plane`` is a normal to use
+    instead and how much of it to take, for each run (:func:`_own_plane`).
     """
     device = x.device
     segments, _, segment_run = run_segment_topology(plan, device)
@@ -734,6 +876,19 @@ def run_planes(x, plan, eye=None, projection=None):
             centre = centre.expand(frames, -1, -1)
             first_unit = first_unit.expand(frames, -1, -1)
             scale = scale.expand(frames, -1, -1)
+
+    if own_plane is not None:
+        own, weight = own_plane
+        own = own - (own * first_unit).sum(-1, keepdim=True) * first_unit
+        length = own.norm(p=2, dim=-1, keepdim=True)
+        # A plane has two normals; the nearer one is the shorter way round.
+        side = torch.where((own * normal).sum(-1, keepdim=True) < 0, -1.0, 1.0)
+        weight = torch.where(length > 1e-4, weight, 0.0)
+        normal = F.normalize(
+            normal * (1 - weight) + own / length.clamp_min(1e-4) * side * weight,
+            p=2,
+            dim=-1,
+        )
 
     second_unit = F.normalize(torch.cross(normal, first_unit, dim=-1), p=2, dim=-1)
     return centre, first_unit * scale, second_unit * scale, normal
@@ -805,11 +960,15 @@ def _camera_points(points, eye, projection):
 
 
 def member_of_segment(circuit, num_segments, device):
-    """Which packed member each segment belongs to (all zeros when unpacked)."""
+    """Which packed member each segment belongs to (all zeros when unpacked).
+
+    ``num_segments`` counts the pieces where a plan cuts the circuit's cubics.
+    """
     sizes = circuit.control_points.parent_batch_sizes
     if sizes is None:
         return torch.zeros(num_segments, dtype=torch.long, device=device)
     counts = (sizes.to(device) // 4).long()
+    counts = counts * (num_segments // int(counts.sum()))
     return torch.repeat_interleave(torch.arange(counts.numel(), device=device), counts)
 
 
@@ -1082,7 +1241,13 @@ def build_stroke_primitive(
     device = x.device
     frames = x.shape[0]
     segments, next_offsets, _ = run_segment_topology(plan, device)
-    centre, first, second, normal = run_planes(x, plan, eye, projection)
+    centre, first, second, normal = run_planes(
+        x,
+        plan,
+        eye,
+        projection,
+        _own_plane(circuit, x, plan) if plan.only_where_bent else None,
+    )
 
     num_runs = plan.num_runs
     members = member_of_segment(circuit, x.shape[1], device)
@@ -1164,7 +1329,7 @@ def build_render_primitives(
         return [
             build_stroke_primitive(
                 circuit,
-                x,
+                cut_cubics(x, plan.pieces),
                 border,
                 border,
                 opacity,

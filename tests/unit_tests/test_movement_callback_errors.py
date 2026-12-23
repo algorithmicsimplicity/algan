@@ -72,7 +72,7 @@ def test_homotopy_is_only_called_with_the_arguments_its_signature_takes():
         return x, y + t, z
 
     algan.Homotopy(line(), coordinates)
-    assert calls == [torch.Tensor]
+    assert set(calls) == {torch.Tensor}
 
     with pytest.raises(TypeError, match="accepts neither"):
         algan.Homotopy(line(), lambda points: points)
@@ -301,3 +301,84 @@ def test_wrong_argument_count_is_reported_when_the_animation_is_recorded():
         algan.PhaseFlow(line(), lambda points, t: points)
     with pytest.raises(TypeError, match="as f\\(z\\)"):
         algan.ApplyComplexFunction(line(), lambda z, t: z)
+
+
+CUBE = [[x, y, z] for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)]
+CUBE_FACES = [
+    [0, 1, 3, 2],
+    [4, 6, 7, 5],
+    [0, 4, 5, 1],
+    [2, 3, 7, 6],
+    [0, 2, 6, 4],
+    [1, 5, 7, 3],
+]
+SHEAR = [[1.0, 0.6, 0.0], [0.0, 0.8, 0.0], [0.0, 0.0, 1.0]]
+
+
+def polyhedron():
+    return algan.Polyhedron(CUBE, CUBE_FACES)
+
+
+def mesh():
+    triangles = [[f[0], f[i], f[i + 1]] for f in CUBE_FACES for i in (1, 2)]
+    return algan.TriangleMesh(torch.tensor(CUBE).float(), torch.tensor(triangles))
+
+
+def solid_points(mob):
+    """Every corner of the triangles ``mob`` is drawn from."""
+    points = [
+        part.get_render_primitives().corners.reshape(-1, 3)
+        for part in mob.get_descendants()
+        if isinstance(part, (algan.TriangleMesh, algan.TriangleVertices))
+    ]
+    return torch.cat(points)
+
+
+@pytest.mark.parametrize("solid", [polyhedron, mesh])
+@pytest.mark.parametrize(
+    "animate",
+    [
+        lambda mob: algan.ApplyMatrix(SHEAR, mob),
+        lambda mob: algan.ApplyPointwiseFunction(
+            mob, lambda points: points @ torch.tensor(SHEAR).to(points).T
+        ),
+        lambda mob: algan.Homotopy(
+            mob,
+            lambda points, t: torch.lerp(
+                points, points @ torch.tensor(SHEAR).to(points).T, t
+            ),
+            runtime=1.0,
+        ),
+    ],
+    ids=["matrix", "pointwise", "homotopy"],
+)
+def test_a_solid_is_reshaped_point_by_point(solid, animate):
+    """A polyhedron recorded the animation and never moved; a mesh was refused."""
+    with algan.Off():
+        mob = solid().spawn()
+    start = solid_points(mob)
+    animate(mob)
+    materialize(1.0)
+    sheared = start @ torch.tensor(SHEAR).to(start).T
+    assert torch.allclose(solid_points(mob), sheared, atol=1e-5)
+    materialize(0.0)
+    assert torch.allclose(solid_points(mob), start, atol=1e-5)
+
+
+@pytest.mark.parametrize("solid", [polyhedron, mesh])
+def test_a_wave_and_a_flow_pass_through_a_solid(solid):
+    with algan.Off():
+        mob = solid().spawn()
+    start = solid_points(mob)
+    algan.ApplyWave(mob, amplitude=0.5, runtime=1.0)
+    algan.PhaseFlow(lambda points: torch.ones_like(points), mob, runtime=1.0)
+    # The crest is between the corners halfway through; it lifts those on the
+    # left before, and those on the right after.
+    for time, side in ((0.4, -1), (0.6, 1)):
+        materialize(time)
+        lifted = (solid_points(mob) - start)[..., 1].abs() > 0.1
+        assert torch.equal(lifted, start[..., 0] * side > 0)
+    materialize(1.0)
+    assert torch.allclose(solid_points(mob), start, atol=1e-4)
+    materialize(2.0)
+    assert torch.allclose(solid_points(mob), start + 1, atol=1e-4)

@@ -20,11 +20,20 @@ import torch
 from algan.animatable_base.animatable import animated_function
 from algan.animatable_base.mob import Mob
 from algan.animation_timeline.animation_contexts import Sync, animation_manager_for
+from algan.animations.carried_frames import (
+    CircuitFrame,
+    carrying_pivots,
+    let_bend,
+    place_points,
+    warn_flattened,
+)
 from algan.constants import easings
 from algan.constants.spatial import ORIGIN
 from algan.errors import AlganConfigurationError
 from algan.mobs.bezier_circuit import BezierCircuitCubic
+from algan.mobs.shapes_2d import TriangleVertices
 from algan.mobs.surfaces.surface import Surface
+from algan.mobs.three_d_models.mesh import TriangleMesh
 from algan.utils.api_renames import _renamed_keywords
 from algan.utils.memory_utils import InsufficientMemoryException, is_out_of_memory
 from algan.utils.python_utils import callable_signature
@@ -46,10 +55,12 @@ def _resolve_mob_and_callable(first, second, *, function_name: str):
 def _geometry_point_owners(mob: Mob) -> list[Mob]:
     """Return fixed-size point buffers which define ``mob``'s geometry.
 
-    Bezier circuits render from their control-point component; surfaces render
-    from their sampled grid.  Modifying those child Mobs gives pointwise
-    animations a common implementation for 2-D paths, text, meshes, imported
-    models, and the sphere batches used by point clouds.
+    Bezier circuits render from their control-point component; surfaces and
+    triangle meshes render from their grid; the faces of a polyhedron, and
+    triangulated text, are triangles which hold their own corners.  Modifying
+    those Mobs gives pointwise animations a common implementation for 2-D
+    paths, text, solids, meshes, imported models, and the sphere batches used by
+    point clouds.
     """
     owners: list[Mob] = []
     seen: set[int] = set()
@@ -57,16 +68,49 @@ def _geometry_point_owners(mob: Mob) -> list[Mob]:
         owner = None
         if isinstance(descendant, BezierCircuitCubic):
             owner = descendant.control_points
-        elif isinstance(descendant, Surface):
+        elif isinstance(descendant, (Surface, TriangleMesh)):
             owner = descendant.grid
+        elif isinstance(descendant, TriangleVertices):
+            owner = descendant
         if owner is not None and id(owner) not in seen:
             seen.add(id(owner))
             owners.append(owner)
     if not owners:
         raise TypeError(
-            f"{type(mob).__name__} has no deformable Bezier or surface geometry."
+            f"{type(mob).__name__} has no deformable Bezier, surface or mesh geometry."
         )
     return owners
+
+
+def _record_point_steps(mob: Mob, step: Callable, arguments, bent_at):
+    """Record ``step`` for every point buffer of ``mob``, and carry its frames along.
+
+    ``arguments(points)`` gives the arguments of ``step`` for one buffer, and
+    ``bent_at(arguments)`` the points at the moments to check for leaving the
+    shape's plane.
+    """
+    owners = _geometry_point_owners(mob)
+    circuits = {
+        id(circuit.control_points): circuit
+        for circuit in mob.get_descendants()
+        if isinstance(circuit, BezierCircuitCubic)
+    }
+    frames = {
+        key: frame
+        for key, circuit in circuits.items()
+        if (frame := CircuitFrame.of(circuit)) is not None
+    }
+    flattened = False
+    with carrying_pivots(mob, owners, [circuits[key] for key in frames]):
+        for owner in owners:
+            given = arguments(owner.location.clone())
+            frame = frames.get(id(owner))
+            target = owner if frame is None else circuits[id(owner)]
+            if frame is not None:
+                flattened |= let_bend(target, frame, bent_at(given))
+            target.animate_function(step, frame=frame, **given)
+    if flattened:
+        warn_flattened(mob)
 
 
 def _as_tensor_like(value: Any, reference: torch.Tensor) -> torch.Tensor:
@@ -408,20 +452,21 @@ def _map_complex_plane(complex_function: Callable, points: torch.Tensor):
 
 @animated_function(
     animated_args={"t": 0.0},
-    unique_args=["initial_points", "target_points"],
+    unique_args=["initial_points", "target_points", "frame"],
 )
 def _pointwise_interpolation_step(
-    point_owner: Mob,
+    mob: Mob,
     t,
     initial_points,
     target_points,
+    frame,
 ):
     t = cast_to_tensor(t).to(initial_points)
     frame_count = t.shape[0]
     start = initial_points.expand(frame_count, -1, -1)
     target = target_points.expand(frame_count, -1, -1)
-    point_owner.location = torch.lerp(start, target, t.reshape(frame_count, 1, 1))
-    return point_owner
+    place_points(mob, torch.lerp(start, target, t.reshape(frame_count, 1, 1)), frame)
+    return mob
 
 
 def _record_point_mapping(
@@ -438,20 +483,26 @@ def _record_point_mapping(
     ``about_point``.
     """
     about_point = cast_to_tensor(about_point)
+
+    def arguments(points):
+        about = about_point.to(points)
+        return {
+            "initial_points": points,
+            "target_points": mapping(points - about) + about,
+        }
+
     with Sync(
         runtime=runtime,
         easing=easing,
         animation_manager=animation_manager_for(mob),
     ):
-        for owner in _geometry_point_owners(mob):
-            initial = owner.location.clone()
-            centered = initial - about_point.to(initial)
-            target = mapping(centered) + about_point.to(initial)
-            owner.animate_function(
-                _pointwise_interpolation_step,
-                initial_points=initial,
-                target_points=target,
-            )
+        _record_point_steps(
+            mob,
+            _pointwise_interpolation_step,
+            arguments,
+            # On the way there the points are only part of the way out of plane.
+            lambda given: given["target_points"],
+        )
     return mob
 
 
@@ -469,7 +520,19 @@ def ApplyPointwiseFunction(
     Each point travels in a straight line from where it is to ``function`` of
     it, so any reshaping you can write as a formula -- bending a line into an
     arc, rounding a square off into a circle -- becomes an animation. Paths,
-    text, surfaces, meshes and imported models are all reshaped.
+    text, surfaces, solids, meshes and imported models are all reshaped. A mesh
+    that brought its own normals goes on being shaded by them, whatever its new
+    shape; set ``recompute_normals=True`` on a :class:`~.TriangleMesh` to shade
+    the shape it takes.
+
+    A flat shape can be tilted and stretched freely. Bent out of any plane, an
+    outline with no fill, such as a :class:`~.Line` or a ``Circle(filled=False)``,
+    is drawn bent; a filled shape or a text is drawn as the flat shape nearest to
+    it, with a warning. Use a :class:`~.Surface` for a sheet that bends.
+
+    The Mob's own ``location``, and for a flat shape its orientation and scale,
+    go along with its points, so a later ``rotate``, ``scale`` or ``move_to``
+    works from where the Mob now is.
 
     Animation
     ---------
@@ -518,6 +581,12 @@ def ApplyPointwiseFunction(
         error lists what each call raised, and the traceback above it shows
         each call's own error.
 
+    Warns
+    -----
+    :class:`.UnsupportedFeatureWarning`
+        If a filled 2-D shape or a text is bent out of its plane, which will not
+        be seen.
+
     Examples
     --------
     Pull a square's points onto the unit circle, rounding it off:
@@ -559,6 +628,10 @@ def ApplyMatrix(
     Each point ``p``, taken relative to ``about_point``, travels in a straight
     line to ``matrix @ p``. A 2×2 matrix acts on x and y only and leaves z
     unchanged. This is :func:`ApplyPointwiseFunction` with a linear map.
+
+    The Mob's own ``location``, and for a flat shape its orientation and scale,
+    go along with its points, so a later ``rotate``, ``scale`` or ``move_to``
+    works from where the Mob now is.
 
     Animation
     ---------
@@ -712,14 +785,22 @@ def ApplyComplexFunction(
 
 @animated_function(
     animated_args={"t": 0.0},
-    unique_args=["homotopy_func", "initial_points"],
+    unique_args=["homotopy_func", "initial_points", "frame"],
 )
-def _homotopy_step(point_owner, t, homotopy_func, initial_points):
+def _homotopy_step(mob, t, homotopy_func, initial_points, frame):
     t = cast_to_tensor(t).to(initial_points)
     frame_count = t.shape[0]
     points = initial_points.expand(frame_count, -1, -1)
-    point_owner.location = homotopy_func(points, t.reshape(frame_count, 1, 1))
-    return point_owner
+    place_points(mob, homotopy_func(points, t.reshape(frame_count, 1, 1)), frame)
+    return mob
+
+
+def _homotopy_samples(given):
+    points = given["initial_points"]
+    if points.shape[0] != 1:
+        return given["homotopy_func"](points, points.new_ones((points.shape[0], 1, 1)))
+    times = torch.tensor([0.25, 0.5, 0.75, 1.0]).to(points).view(-1, 1, 1)
+    return given["homotopy_func"](points.expand(len(times), -1, -1), times)
 
 
 @_renamed_keywords(mobject="mob")
@@ -736,16 +817,25 @@ def Homotopy(
     only where it ends up, so a shape can bend, ripple or swirl on its way. At
     progress ``t`` each point is at ``homotopy_func`` of its starting position
     and ``t``; for the animation to start where the Mob is, the function should
-    return every point unchanged at ``t = 0``. Paths, text, surfaces, meshes
-    and imported models are all deformed.
+    return every point unchanged at ``t = 0``. Paths, text, surfaces, solids,
+    meshes and imported models are all deformed.
+
+    A flat shape can be tilted and stretched freely. Bent out of any plane, an
+    outline with no fill, such as a :class:`~.Line` or a ``Circle(filled=False)``,
+    is drawn bent; a filled shape or a text is drawn as the flat shape nearest to
+    it, with a warning. Use a :class:`~.Surface` for a sheet that bends.
+
+    The Mob's own ``location``, and for a flat shape its orientation and scale,
+    go along with its points, so a later ``rotate``, ``scale`` or ``move_to``
+    works from where the Mob now is.
 
     Animation
     ---------
     Recorded as an animation of ``runtime`` seconds, over which ``t`` sweeps
     from ``0`` to ``1``; an enclosing context's ``runtime`` rescales it like any
     other animation, and inside ``Off()`` the deformation at ``t = 1`` is
-    applied at once. ``homotopy_func`` is called again for every batch of
-    frames while rendering. Applies to the Mob and all of its descendants.
+    applied at once. ``homotopy_func`` is called when the animation is recorded,
+    and again for every batch of frames while rendering. Applies to the Mob and all of its descendants.
 
     Parameters
     ----------
@@ -793,6 +883,12 @@ def Homotopy(
         If a ``homotopy_func`` that takes only ``(points, t)`` returns points of
         a different shape from those it was given.
 
+    Warns
+    -----
+    :class:`.UnsupportedFeatureWarning`
+        If a filled 2-D shape or a text is bent out of its plane, which will not
+        be seen.
+
     Examples
     --------
     Ripple a square, and let it settle flat again:
@@ -822,12 +918,13 @@ def Homotopy(
         easing=easing,
         animation_manager=animation_manager_for(mob),
     ):
-        for owner in _geometry_point_owners(mob):
-            owner.animate_function(
-                _homotopy_step,
-                homotopy_func=homotopy,
-                initial_points=owner.location.clone(),
-            )
+        _record_point_steps(
+            mob,
+            _homotopy_step,
+            lambda points: {"homotopy_func": homotopy, "initial_points": points},
+            # It may bend and come back flat, so the way there is looked at too.
+            _homotopy_samples,
+        )
     return mob
 
 
@@ -933,17 +1030,30 @@ def ComplexHomotopy(
 
 @animated_function(
     animated_args={"t": 0.0},
-    unique_args=["vector_field", "initial_points", "virtual_time", "integration_steps"],
+    unique_args=[
+        "vector_field",
+        "initial_points",
+        "virtual_time",
+        "integration_steps",
+        "frame",
+    ],
 )
 def _phase_flow_step(
-    point_owner,
+    mob,
     t,
     vector_field,
     initial_points,
     virtual_time,
     integration_steps,
+    frame,
 ):
     """Deterministic RK4 integration from the initial geometry to each frame."""
+    points = _flow(t, vector_field, initial_points, virtual_time, integration_steps)
+    place_points(mob, points, frame)
+    return mob
+
+
+def _flow(t, vector_field, initial_points, virtual_time, integration_steps):
     t = cast_to_tensor(t).to(initial_points)
     frame_count = t.shape[0]
     points = initial_points.expand(frame_count, -1, -1).clone()
@@ -954,8 +1064,7 @@ def _phase_flow_step(
         k3 = vector_field(points + 0.5 * dt * k2)
         k4 = vector_field(points + dt * k3)
         points = points + (dt / 6.0) * (k1 + 2 * k2 + 2 * k3 + k4)
-    point_owner.location = points
-    return point_owner
+    return points
 
 
 @_renamed_keywords(mobject="mob")
@@ -975,6 +1084,10 @@ def PhaseFlow(
     starting geometry with fourth-order Runge-Kutta, so the result does not
     depend on the frame rate or on how frames are batched, unlike an updater
     that adds a small step every frame.
+
+    The Mob's own ``location``, and for a flat shape its orientation and scale,
+    go along with its points, so a later ``rotate``, ``scale`` or ``move_to``
+    works from where the Mob now is.
 
     Animation
     ---------
@@ -1031,6 +1144,12 @@ def PhaseFlow(
     :class:`.AlganConfigurationError`
         If ``integration_steps`` is less than ``1``.
 
+    Warns
+    -----
+    :class:`.UnsupportedFeatureWarning`
+        If a filled 2-D shape or a text is bent out of its plane, which will not
+        be seen.
+
     Examples
     --------
     Turn four dots a quarter of the way around the origin:
@@ -1062,14 +1181,17 @@ def PhaseFlow(
         easing=easing,
         animation_manager=animation_manager_for(mob),
     ):
-        for owner in _geometry_point_owners(mob):
-            owner.animate_function(
-                _phase_flow_step,
-                vector_field=vector_field,
-                initial_points=owner.location.clone(),
-                virtual_time=float(virtual_time),
-                integration_steps=int(integration_steps),
-            )
+        _record_point_steps(
+            mob,
+            _phase_flow_step,
+            lambda points: {
+                "vector_field": vector_field,
+                "initial_points": points,
+                "virtual_time": float(virtual_time),
+                "integration_steps": int(integration_steps),
+            },
+            lambda given: _flow(1.0, **given),
+        )
     return mob
 
 

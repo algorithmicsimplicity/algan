@@ -48,10 +48,10 @@ from algan.animation_timeline.animation_contexts import Off, Sync
 from algan.constants.color import *
 from algan.constants.spatial import OUTWARD, RIGHT, UP
 from algan.errors import AlganConfigurationError
+from algan.mobs.nonplanar_circuit import bent_frames, classify_circuit
 from algan.mobs.nonplanar_circuit import (
     build_render_primitives as build_nonplanar_render_primitives,
 )
-from algan.mobs.nonplanar_circuit import classify_circuit
 from algan.mobs.stroke_style import _stroke_style
 from algan.rendering.mps_compat import cummax_values
 from algan.rendering.raytracing.utils import (
@@ -1470,26 +1470,21 @@ class BezierCircuitCubic(Mob):
         self.scene._has_explicit_color_alpha = True
 
     def _set_component_alpha(self, value, *, stroke):
-        from algan.animatable_base.mob import _validate_opacity
+        from algan.animatable_base.mob import _validate_opacity, _writing_alpha
 
         value = _validate_opacity(cast_to_tensor(value))
-        scene = self.scene
-        # These writes set alpha deliberately, including back to 1, so they
-        # must not be mistaken for a color write that keeps the old alpha.
-        previous = getattr(scene, "_writing_component_alpha", False)
-        scene._writing_component_alpha = True
-        try:
-            with Sync(animation_manager=self.animation_manager):
-                for circuit in self.get_descendants():
-                    if not isinstance(circuit, BezierCircuitCubic):
-                        continue
-                    for part in circuit._component_alpha_parts(stroke=stroke):
-                        colors = part.color.clone()
-                        colors[..., -1:] = value
-                        part.set_non_recursive(color=colors)
-                    circuit._mark_explicit_alpha(stroke=stroke)
-        finally:
-            scene._writing_component_alpha = previous
+        with (
+            _writing_alpha(self.scene),
+            Sync(animation_manager=self.animation_manager),
+        ):
+            for circuit in self.get_descendants():
+                if not isinstance(circuit, BezierCircuitCubic):
+                    continue
+                for part in circuit._component_alpha_parts(stroke=stroke):
+                    colors = part.color.clone()
+                    colors[..., -1:] = value
+                    part.set_non_recursive(color=colors)
+                circuit._mark_explicit_alpha(stroke=stroke)
 
     @property
     def stroke_color(self):
@@ -1825,22 +1820,46 @@ class BezierCircuitCubic(Mob):
             ignored_dims=[-1],
         )
         num_control_points = 4  # cubic beziers
-        if self._nonplanar_plan is not None:
-            if self._stroke_style_key() is not None:
-                raise AlganConfigurationError(
-                    "Stroke cap/join controls require an unshaded planar path; "
-                    "nonplanar paths and shaded boundaries currently require round styles"
-                )
-            # Not projectable onto one plane: this circuit renders as PN patches
-            # and/or per-run circuits built from the same live control points.
-            return build_nonplanar_render_primitives(
-                self,
-                unsquish(self.control_points.location, -2, num_control_points),
-                self.grid.get_animated_attribute("color"),
-                self.border_grid.get_animated_attribute("color"),
-                *shader_vars[:1],
-                *shader_vars[2:],
+        plan = self._nonplanar_plan
+        if plan is None:
+            return self._get_planar_render_primitives(shader_vars)
+        bent = None
+        if plan.only_where_bent:
+            bent = bent_frames(
+                self, unsquish(self.control_points.location, -2, num_control_points)
             )
+            if not bool(bent.any()):
+                return self._get_planar_render_primitives(shader_vars)
+        planar = None
+        if bent is not None and not bool(bent.all()):
+            # Each half of the batch is drawn its own way, and is transparent
+            # in the frames of the other.
+            opacity = shader_vars[0]
+            shown = bent.view(-1, 1, 1).to(opacity)
+            planar = self._get_planar_render_primitives(
+                [opacity * (1 - shown), *shader_vars[1:]]
+            )
+            shader_vars = [opacity * shown, *shader_vars[1:]]
+        if self._stroke_style_key() is not None:
+            raise AlganConfigurationError(
+                "Stroke cap/join controls require an unshaded planar path; "
+                "nonplanar paths and shaded boundaries currently require round styles"
+            )
+        # Not projectable onto one plane: this circuit renders as PN patches
+        # and/or per-run circuits built from the same live control points.
+        nonplanar = build_nonplanar_render_primitives(
+            self,
+            unsquish(self.control_points.location, -2, num_control_points),
+            self.grid.get_animated_attribute("color"),
+            self.border_grid.get_animated_attribute("color"),
+            *shader_vars[:1],
+            *shader_vars[2:],
+        )
+        return nonplanar if planar is None else [planar, *nonplanar]
+
+    def _get_planar_render_primitives(self, shader_vars):
+        """The analytic circuit, drawn on the one plane the Mob's frame gives."""
+        num_control_points = 4  # cubic beziers
         # Read the color rows as plain tensors. ``mob.color`` hands back a
         # :class:`~algan.constants.color.Color` so callers get its rgb / glow /
         # opacity views, but a Tensor subclass routes *every* subsequent
