@@ -702,14 +702,17 @@ class Tex(Mob):
             rebuilt when the result is still text.
         """
         result = super().become(other_mob, *args, **kwargs)
-        # ``detach_history`` returns a clone, and cubic morphing may expand the
-        # packed glyph batch to match the target. Cached lightweight views from
-        # the pre-morph object still carry the old size/data_sub_inds, so rebuild
-        # the sequence against the returned batch owner.
-        if isinstance(result, Tex) and result._character_batch is not None:
-            result.character_mobs = BatchedMobViewSequence(
-                result._character_batch,
-                result._character_batch.location.shape[-2],
+        # A morph that keeps this object (``detach_history=False``) may still have
+        # changed how many glyphs its pack holds, and which of them are on screen:
+        # rebuild the views on the ones the target had. A new Mob arrives with
+        # its views already on its own glyphs (``_splice_replacement``).
+        batch = self._character_batch
+        if result is self and batch is not None:
+            members = batch.__dict__.get("_morph_members")
+            self.character_mobs = BatchedMobViewSequence(
+                batch,
+                batch.location.shape[-2] if members is None else len(members),
+                members,
             )
         return result
 

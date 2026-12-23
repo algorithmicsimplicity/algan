@@ -328,3 +328,61 @@ def test_an_instant_group_write_partially_overlapping_an_animation():
     a1, a2 = _materialize([t0 + dt for dt in offs], [m1, m2])
     _assert_matches(offs, a1, [R * 2 + U] * len(offs))
     _assert_matches(offs, a2, [U] * len(offs))
+
+
+def test_instant_writes_one_after_another_each_hold_what_they_wrote():
+    """What a write left is read off the edits recorded after it: another write
+    of the same rows, one of some of them, or none at all.
+    """
+    mobs = [Mob().spawn(animate=False) for _ in range(4)]
+    group = Group(mobs)
+    t0 = _now()
+    with Sync(easing=easings.identity):
+        with Seq(runtime=4):
+            group.move(R)  # [t0, t0+4]
+        with Seq():
+            for second in range(1, 4):
+                Scene.wait(1)
+                with Off():
+                    # Mobs 0 to 2, then 1 and 2, then 2; mob 3 is only moved.
+                    Group(mobs[second - 1 : 3]).location = U * second
+    offs = [0.5, 1.5, 2.5, 3.5, 5]
+    written = [[0, 1, 1, 1, 1], [0, 1, 2, 2, 2], [0, 1, 2, 3, 3]]
+    actual = _materialize([t0 + dt for dt in offs], mobs)
+    for values, held in zip(actual, written):
+        _assert_matches(
+            offs, values, [U * k if k else R * _lin(offs[0], 0, 4) for k in held]
+        )
+    _assert_matches(offs, actual[3], [R * _lin(dt, 0, 4) for dt in offs])
+
+
+def _resolve_operations(count):
+    """Tensor operations a resolve takes over ``count`` Mobs written once each."""
+    from torch.overrides import TorchFunctionMode
+
+    class Counter(TorchFunctionMode):
+        calls = 0
+
+        def __torch_function__(self, func, types, args=(), kwargs=None):
+            self.calls += 1
+            return func(*args, **(kwargs or {}))
+
+    SceneManager.reset()
+    mobs = [Mob().spawn(animate=False) for _ in range(count)]
+    with Sync():
+        Group(mobs).move(R)
+        with Off():
+            for mob in mobs:
+                mob.move(U)
+    timeline = mobs[0].scene.timeline_manager
+    with Counter() as counter:
+        timeline._resolve_replay_windows()
+    assert len(timeline._plain_write_replays) == count
+    return counter.calls
+
+
+def test_resolving_instant_writes_takes_time_in_proportion_to_them():
+    """REGRESSION. Each write looked through all those after it: 800 glyphs
+    recolored one by one during an animation took 4 s, at every still.
+    """
+    assert _resolve_operations(80) < 5 * _resolve_operations(20)

@@ -156,6 +156,89 @@ sequence readable:
    :doc:`new_user_tutorials/combining_animations` -- all of this properly,
    including rate functions and the timing recipes.
 
+The animation classes themselves have no counterparts, because the method call
+*is* the animation:
+
+=============================================  ====================================
+Manim                                          Algan
+=============================================  ====================================
+``Create(mob)``, ``Write(text)``,              ``mob.spawn()``
+``FadeIn(mob)``, ``GrowFromCenter(mob)``
+``FadeOut(mob)``, ``Uncreate(mob)``            ``mob.despawn()``
+``Transform(a, b)``,                           ``a = a.become(b)``
+``ReplacementTransform(a, b)``
+``Rotate(mob, PI / 2)``                        ``mob.rotate(90, OUT)``
+``FadeToColor(mob, RED)``                      ``mob.color = RED``
+``AnimationGroup(...)``                        ``with Sync():``
+``LaggedStart(..., lag_ratio=0.1)``            ``with Lag(0.1):``
+``Succession(...)``                            ``with Seq():``
+``run_time=2, rate_func=linear``               ``with Seq(runtime=2,
+                                               easing=easings.linear):``
+=============================================  ====================================
+
+``Indicate``, ``Circumscribe``, ``MoveAlongPath``, ``TransformMatchingTex`` and a
+few more do exist in Algan, as functions you call:
+:doc:`galleries/built_in_animations` shows them all.
+
+Updaters and value trackers
+===========================
+
+An updater takes the Mob and the time ``t`` in seconds since it was added. ``t`` is
+*not* Manim's ``dt``: say where the Mob should be at time ``t``, rather than how
+much further it should go.
+
+==============================================  ===================================
+Manim                                           Algan
+==============================================  ===================================
+``mob.add_updater(lambda m: m.next_to(dot))``   ``mob.add_updater(lambda m, t:
+                                                m.move_next_to(dot, RIGHT))``
+``mob.add_updater(lambda m, dt:                 ``mob.add_updater(lambda m, t:
+m.rotate(dt))``                                 m.rotate(t * RADIANS))``
+``always_redraw(lambda: Line(a, b))``           ``line.add_updater(lambda m, t:
+                                                m.become(Line(...)))``
+``x = ValueTracker(0)``                         ``x = mn.ValueTracker(0)``
+                                                ``x.spawn(animate=False)``
+``self.play(x.animate.set_value(5))``           ``x.set_value(5)``
+==============================================  ===================================
+
+A :class:`~algan.mobs.manim_compat.ValueTracker` lives in ``algan.manim`` and has
+to be spawned like everything else, although it draws nothing: set before it is
+spawned, it changes at once, and whatever follows it never moves. Spawn it with
+``animate=False``, or inside ``Off()``, since there is no entrance to wait for.
+
+.. algan:: MigratingUpdaters
+
+    from algan import *
+    import algan.manim as mn
+
+    with Off():
+        x = mn.ValueTracker(-2).spawn()
+        dot = Dot(LEFT * 2 + UP, color=YELLOW).spawn()
+        number = DecimalNumber(-2, integer_places=1).spawn()
+        arrow = Arrow(DOWN, dot.location).spawn()
+
+    dot.add_updater(lambda dot, t: dot.move_to(RIGHT * x.get_value() + UP))
+    number.add_updater(
+        lambda number, t: number.set_value(x.get_value()).move_next_to(dot, UP)
+    )
+    # What Manim's always_redraw does.
+    arrow.add_updater(lambda arrow, t: arrow.become(Arrow(DOWN, dot.location)))
+
+    with Seq(runtime=3):
+        x.set_value(2)
+
+    Scene.save_video()
+
+What an updater redraws has to be the same kind of Mob each time, with no more
+parts than it was spawned with: a video's Mobs are counted before its frames are
+drawn. That is why the number above is a :class:`~algan.mobs.numeric_display.DecimalNumber`,
+whose digits change in place, and not a ``Text`` redrawn every frame.
+
+.. seealso::
+
+   :doc:`new_user_tutorials/updaters` -- updaters from the beginning, including
+   how to stop one and how they behave across a morph.
+
 Angles are in degrees
 =====================
 
@@ -567,9 +650,9 @@ turn warns and says what the degree spelling would be::
 Whole numbers never warn -- ``Arc(angle=5)`` is a real five degree arc.
 
 Manim animations, on the other hand, do not come across: ``Transform``,
-``Create``, ``FadeIn`` and friends have no meaning on Algan's timeline. Most of
-the common ones have a direct equivalent in
-:doc:`galleries/built_in_animations`.
+``Create``, ``FadeIn`` and friends have no meaning on Algan's timeline, and
+neither do ``self.play`` and ``self.add``. Asking for one, as ``mn.Create`` or
+``Scene.play``, raises an error that says what to write instead.
 
 Where To Next
 =============

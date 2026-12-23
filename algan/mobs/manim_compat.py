@@ -30,10 +30,15 @@ from algan.animatable_base.mob import (
     _MANIM_METHOD_HINTS,
     Mob,
 )
-from algan.animation_timeline.animation_contexts import Off
+from algan.animation_timeline.animation_contexts import Off, Sync
 from algan.constants.color import Color, to_color
 from algan.constants.spatial import OUTWARD
-from algan.errors import UnsupportedFeatureWarning, _user_stacklevel
+from algan.errors import (
+    AnimatedBeforeSpawnWarning,
+    UnsupportedFeatureError,
+    UnsupportedFeatureWarning,
+    _user_stacklevel,
+)
 from algan.mobs.bezier_circuit import BezierCircuitCubic
 from algan.mobs.group import Group as _AlganGroup
 from algan.mobs.image_mob import ImageMob
@@ -42,6 +47,7 @@ from algan.mobs.stroke_style import _stroke_style
 from algan.mobs.typst import MathTypst as _NativeMathTypst
 from algan.mobs.typst import Typst as _NativeTypst
 from algan.mobs.typst import _TypstSelection
+from algan.scene_manager import SceneManager
 from algan.settings import SETTINGS
 
 # Every other manim entry point in Algan goes through a ``LazyModule`` whose
@@ -54,6 +60,7 @@ from algan.settings import SETTINGS
 # Importing the cache writes nothing to disk; the directories are made on first
 # use.
 from algan.utils import manim_svg_cache as _manim_svg_cache  # noqa: F401
+from algan.utils.api_renames import _ROTATE_MANIM_KEYWORDS, _answers_manim_keywords
 from algan.utils.tensor_utils import cast_to_tensor
 
 # Public compatibility classes are registered by Manim class name so methods
@@ -68,7 +75,37 @@ _MANIM_WRAPPER_REGISTRY: dict[str, type[ManimCompatMob]] = {}
 _ALGAN_MEANING_WINS = frozenset({"animate"})
 
 
+def _one_frame_for_manim(value: torch.Tensor):
+    """Stop a batch of frames from reaching Manim, which draws one at a time.
+
+    An updater replayed over a batch reads ``dot.get_center()`` as one row per
+    frame, ``(F, 1, 3)``. Manim took that for several points, or failed on it far
+    from the updater. This has the updater called once per frame instead, where
+    the row is one point again. Does nothing outside a replayed updater.
+    """
+    if value.ndim >= 3 and value.shape[0] > 1:
+        timeline = SceneManager.instance().current_scene.timeline_manager
+        if timeline.is_replaying():
+            timeline.replay_running_call_one_frame_at_a_time()
+
+
+def _note_values_for_manim(timeline, values):
+    """Mark an updater that hands Manim a position as one to replay per frame.
+
+    Called while the updater is first applied, so that a render need not find
+    out half way through a batch -- too late once the updater has written
+    something, since calling it again would apply a ``move`` twice.
+    """
+    if (
+        timeline.is_running_updater()
+        and not timeline.is_replaying()
+        and any(isinstance(value, torch.Tensor) for value in values)
+    ):
+        timeline.replay_running_updater_one_frame_at_a_time()
+
+
 def _tensor_to_manim(value: torch.Tensor):
+    _one_frame_for_manim(value)
     value = value.detach().cpu()
     if value.numel() == 1:
         # A scalar: ``get_width()`` is a ``(1, 1, 1)`` tensor, and Manim tests
@@ -286,6 +323,47 @@ def _sync_image_geometry_to_manim(algan_mob: ImageMob, manim_mob):
         manim_mob.set_opacity(opacity)
 
 
+def _push_template_style(manim_mob, color, opacity, stroke_color):
+    """Give a Manim node that draws nothing the style its Algan Mob was set to.
+
+    ``DecimalNumber.set_value`` builds new digits and gives them all this style,
+    so a number colored through Algan went back to its first color as soon as
+    its value changed.
+
+    The Mob is a bare container, and its colors are transparent whatever the
+    node's are: their alpha is a placeholder, and written here it made every
+    ``set_value`` draw an invisible number. The colors themselves are the
+    node's until something recolors the Mob, and its ``opacity`` is a factor on
+    the opacities the node came with. That factor is only for parts: a path
+    still to be given its points will draw itself, at the Mob's own opacity.
+    """
+    if not hasattr(manim_mob, "set_fill") or not hasattr(manim_mob, "set_stroke"):
+        return
+    factor = float(opacity.reshape(-1)[0]) if manim_mob.submobjects else 1.0
+    for name, rows, write in (
+        ("fill", color, manim_mob.set_fill),
+        ("stroke", stroke_color, manim_mob.set_stroke),
+    ):
+        old = getattr(manim_mob, f"{name}_color", None)
+        rgb = Color(rows.reshape(-1, rows.shape[-1])[0, :3].detach().cpu())
+        if old is not None and (
+            np.abs(np.asarray(old.to_rgb()) - rgb[:3].numpy()).max() > 0.5 / 255
+        ):
+            write(color=to_manim(rgb), family=False)
+        # What the node had when a factor was last applied, so that applying
+        # it again at the next edit does not compound.
+        opacity_name = f"{name}_opacity"
+        now = getattr(manim_mob, opacity_name, None)
+        if now is None:
+            continue
+        base, written = manim_mob.__dict__.get(f"_algan_{opacity_name}", (now, now))
+        if now != written:
+            base = now
+        if factor != 1 or base != now:
+            write(opacity=base * factor, family=False)
+        manim_mob.__dict__[f"_algan_{opacity_name}"] = (base, base * factor)
+
+
 def _push_shape_to_manim(manim_mob, points, style, *, filled):
     """Give one Manim node the points and style an Algan Mob draws it with.
 
@@ -293,29 +371,38 @@ def _push_shape_to_manim(manim_mob, points, style, *, filled):
     the node has none to take; ``style`` holds its color, opacity, stroke
     color, stroke opacity and stroke width rows, of which the first counts.
     """
+    # A path begun with ``start_new_path`` is one loose point until something is
+    # drawn from it. Nothing draws it here either: the Mob's rows are four copies
+    # of the point, transparent. Written back they made a finished curve of no
+    # length and a stroke of opacity 0, and the lines added next were invisible.
+    if 0 < len(manim_mob.points) < manim_mob.n_points_per_cubic_curve:
+        if points is not None:
+            manim_mob.points = points[: len(manim_mob.points)].copy()
+        return
+
     # Parent transforms cannot change a Manim path's point count.  If an
     # Algan-only structural morph has done so, keeping the semantic Manim
     # object's original topology is safer than assigning an incompatible point
     # layout to a class such as NumberLine/Axes.
+    loose = len(manim_mob.points) % manim_mob.n_points_per_cubic_curve
     if (
         len(manim_mob.points) > 0
         and points is not None
-        and len(points) == len(manim_mob.points)
+        and len(points) == len(manim_mob.points) - loose
     ):
-        manim_mob.points = points.copy()
+        manim_mob.points = (
+            np.concatenate((points, manim_mob.points[-loose:]))
+            if loose
+            else points.copy()
+        )
 
-    # Style is synchronized only onto nodes that draw something. A Manim
-    # node with no points of its own has no appearance -- its style is a
-    # template that ``init_colors`` and ``match_style`` broadcast over the
-    # family whenever Manim rebuilds it. The matching Algan node is a bare
-    # container whose color and opacity rows are placeholders, so writing
-    # them here hands Manim a template that erases the real geometry:
-    # ``DecimalNumber.set_value`` rebuilds its glyphs and then calls
-    # ``init_colors()``, which is what made every ``set_value`` render an
-    # invisible number.
-    if len(manim_mob.points) == 0:
-        return
     color, opacity, stroke_color, stroke_opacity, stroke_width = style
+    # A Manim node with no points of its own has no appearance -- its style is
+    # a template that ``init_colors`` and ``match_style`` broadcast over the
+    # family whenever Manim rebuilds it.
+    if len(manim_mob.points) == 0:
+        _push_template_style(manim_mob, color, opacity, stroke_color)
+        return
     if hasattr(manim_mob, "set_fill"):
         fill_color, fill_opacity = _uniform_color_and_opacity(color, opacity)
         manim_mob.set_fill(
@@ -349,6 +436,9 @@ def _row_style(mob):
 def _packed_child(mob):
     """The one Mob a pack (or a packed conversion) holds the next level in."""
     children = mob.get_non_component_children()
+    holder = getattr(mob, "_parts_holder", None)
+    if any(child is holder for child in children):
+        return holder
     return children[0] if len(children) == 1 else None
 
 
@@ -473,6 +563,52 @@ def _native_text_glyphs(mob: Mob):
     return list(mob.character_mobs)
 
 
+def _edit_as_map(before, after):
+    """How one Manim edit carried a Mobject along: ``(factors, offset)``.
+
+    A point ``p`` that rode with the Mobject is at ``p * factors + offset``
+    afterwards. ``factors`` holds one number per axis, and is all ones unless
+    the edit was a scaling or stretching along the axes to within rounding: any
+    other edit of the same outline -- an arrow given new ends -- carries things
+    by its center alone. ``None`` when the edit left the Mobject where it was, or
+    rebuilt it with other geometry, so that no point of one is a point of the
+    other.
+    """
+    old, new = (
+        [np.asarray(node.points, dtype=float) for node in mobject.get_family()]
+        for mobject in (before, after)
+    )
+    if [len(points) for points in old] != [len(points) for points in new]:
+        return None
+    old, new = np.concatenate(old), np.concatenate(new)
+    finite = np.isfinite(old).all(-1) & np.isfinite(new).all(-1)
+    old, new = old[finite], new[finite]
+    if not len(old):
+        return None
+    span = max(np.ptp(old, axis=0).max(), np.ptp(new, axis=0).max(), 1e-6)
+    tolerance = 1e-4 * span
+    if np.abs(new - old).max() <= tolerance:
+        return None
+    ones = np.ones(3)
+    shift = (new - old).mean(0)
+    if np.abs(new - old - shift).max() <= tolerance:
+        return ones, shift
+    old_center, new_center = old.mean(0), new.mean(0)
+    p, q = old - old_center, new - new_center
+    spread = (p * p).sum(0)
+    flat = spread <= (1e-4 * span) ** 2 * len(p)
+    factors = (p * q).sum(0) / np.where(flat, 1.0, spread)
+    # A flat outline does not say how much it was scaled across its plane. An
+    # even scaling goes on there; a stretch along one axis leaves it alone.
+    known = factors[~flat]
+    even = len(known) and np.ptp(known) <= 1e-3 * np.abs(known).max()
+    factors = np.where(flat, known.mean() if even else 1.0, factors)
+    if np.abs(p * factors - q).max() > 1e-3 * span or np.abs(factors).min() < 1e-6:
+        old_middle = (old.min(0) + old.max(0)) / 2
+        return ones, (new.min(0) + new.max(0)) / 2 - old_middle
+    return factors, new_center - old_center * factors
+
+
 def _algan_mob_to_manim(mob: Mob):
     if isinstance(mob, (ManimCompatMob, _TypstSelection)):
         return mob._sync_manim_from_algan()
@@ -578,6 +714,7 @@ def _scale_factor_to_manim(scale_factor):
     ``(1, N, 3)``, reshaping the very geometry the stretch was meant to resize.
     """
     if isinstance(scale_factor, torch.Tensor):
+        _one_frame_for_manim(scale_factor)
         scale_factor = scale_factor.detach().cpu()
         if scale_factor.ndim == 0:
             return scale_factor.item()
@@ -997,6 +1134,21 @@ def _accepts_keyword(manim_class, name):
     )
 
 
+def _carry(mob, factors, offset):
+    """Move ``mob`` and all it holds by the map :func:`_edit_as_map` found."""
+    if (factors == 1).all():
+        mob.set_location(mob.location + cast_to_tensor(offset))
+        return
+    for part in mob.get_descendants():
+        location, basis = part.location, part.basis
+        scale = torch.as_tensor(factors, dtype=location.dtype, device=location.device)
+        shift = torch.as_tensor(offset, dtype=location.dtype, device=location.device)
+        part.set_non_recursive(
+            location=location * scale + shift,
+            basis=basis * scale.repeat(3).to(basis),
+        )
+
+
 class ManimCompatMob(ManimMob):
     """Base class for Mobs whose construction/query API is supplied by Manim.
 
@@ -1092,6 +1244,8 @@ class ManimCompatMob(ManimMob):
         for key, value in tuple(manim_kwargs.items()):
             if key.endswith("_range") and isinstance(value, tuple):
                 manim_kwargs[key] = list(value)
+        scene = algan_kwargs.get("scene") or SceneManager.instance().current_scene
+        _note_values_for_manim(scene.timeline_manager, (*args, *kwargs.values()))
         handed = _handed_over((*args, *kwargs.values()))
         source = self._manim_class(
             *(to_manim(arg) for arg in args),
@@ -1099,6 +1253,12 @@ class ManimCompatMob(ManimMob):
         )
         with _taking_in(None if batch else handed):
             self._initialize_from_manim(source, batch=batch, **algan_kwargs)
+        if self._manim_class in (_manim.VGroup, _manim.Group) and any(
+            isinstance(arg, Mob) and arg.is_spawned_in_subtree() for arg in args
+        ):
+            # Not taken in (see _handed_over). For the warning that this group
+            # was never spawned, which is the only sign of moving a copy.
+            self.__dict__["_copies_shown_mobs"] = True
         for key, value in component_opacity.items():
             setattr(self, key, value)
 
@@ -1113,6 +1273,10 @@ class ManimCompatMob(ManimMob):
         obj = cls.__new__(cls)
         obj._initialize_from_manim(source, scene=scene, add_to_scene=add_to_scene)
         return obj
+
+    def _stand_for_morph_target(self, target, counterparts):
+        super()._stand_for_morph_target(target, counterparts)
+        self._exposed_manim_baseline = None
 
     def get_manim_mobject(self):
         """Return the backing Manim object used for compatibility operations."""
@@ -1164,7 +1328,74 @@ class ManimCompatMob(ManimMob):
             before_source, batch=packed, scene=self.scene, add_to_scene=False
         )
         _preserve_algan_state_unchanged_by_manim(self, before, target)
-        return self.become(target, detach_history=False)
+        return self._become_conversion(target, before_source, source)
+
+    def _attached_below(self):
+        """Every ``(owner, child)`` where a part of this Mob, or the Mob itself,
+        holds a child the user attached to it.
+        """
+        found, stack = [], [self]
+        while stack:
+            owner = stack.pop()
+            if not isinstance(owner, ManimMob):
+                continue
+            found.extend((owner, child) for child in owner._attached_children())
+            if not owner._parts_packed:
+                stack.extend(owner._drawn_parts())
+        return found
+
+    def _become_conversion(self, target, before_source, source):
+        """Morph in place into ``target``, the conversion of an edited copy of
+        the Manim object, carrying along what the user attached to this Mob.
+
+        The conversion has no counterpart for an attached child, and the morph
+        would shrink it away as a part the edit removed: a label added to an
+        arrow vanished at the arrow's next ``move_to``. Attached children go
+        where the edit took the Mob instead (:func:`_edit_as_map`).
+        """
+        attached = self._attached_below()
+        if not attached:
+            self.become(target, detach_history=False)
+            self._keep_manim_object(source)
+            return self
+        owners = {id(owner): owner for owner, _ in attached}
+        children = {key: list(owner.children) for key, owner in owners.items()}
+        held = {id(child) for _, child in attached}
+        carried = _edit_as_map(before_source, source)
+        try:
+            for owner in owners.values():
+                owner.children[:] = [c for c in owner.children if id(c) not in held]
+            self._note_hierarchy_change()
+            with Sync(animation_manager=self.animation_manager):
+                self.become(target, detach_history=False)
+                if carried is not None:
+                    for _, child in attached:
+                        _carry(child, *carried)
+        finally:
+            for key, owner in owners.items():
+                owner.children.extend(c for c in children[key] if id(c) in held)
+            self._note_hierarchy_change()
+        self._keep_manim_object(source)
+        return self
+
+    def _keep_manim_object(self, source):
+        """Stand for ``source`` again, after a morph into its own conversion.
+
+        ``become`` morphs into a copy of its target and leaves this Mob standing
+        for the copy's Manim objects (:meth:`_stand_for_morph_target`). Here the
+        target was converted from ``source``, which is what a part grafted in
+        from it holds and what the user may hold as ``mob.manim_mobject``: with
+        the copy left in its place, ``axes.x_axis`` was a node no part of the
+        axes drew once ``add_coordinates`` had rebuilt them, and coloring it
+        changed nothing on screen.
+        """
+        copied, self.manim_mobject = self.manim_mobject, source
+        if copied is not source:
+            _rebind_parts(self, copied, source)
+            # The copy took the curves drawn, which can be more than its own.
+            for old, new in zip(copied.get_family(), source.get_family()):
+                if len(old.points) > len(new.points) >= new.n_points_per_cubic_curve:
+                    new.points = old.points
 
     def _ask_each_frame(self, name, args, kwargs):
         """Ask the backing Mobject a geometry query once per frame.
@@ -1387,6 +1618,7 @@ class ManimCompatMob(ManimMob):
         )
         return self._animate_to_manim(source, before_source=before)
 
+    @_answers_manim_keywords(**_ROTATE_MANIM_KEYWORDS)
     def rotate(
         self,
         angle: float | torch.Tensor,
@@ -1528,11 +1760,16 @@ class ManimCompatMob(ManimMob):
                 before_source, batch=packed, scene=self.scene, add_to_scene=False
             )
             _preserve_algan_state_unchanged_by_manim(self, before, target)
+        attached = self._attached_children()
         # The target only has to supply geometry, and an unspawned Mob is a
         # perfectly good source for that. Only the part grafted in below is
         # spawned: the target's own root would draw a second copy of this Mob.
         with Off(animation_manager=self.animation_manager):
-            self.become(target, detach_history=False)
+            self._become_conversion(
+                target,
+                self.manim_mobject if before_source is None else before_source,
+                self.manim_mobject,
+            )
 
         if keep_parts:
             # Inside a replay that is all a frame can show, whatever the edit
@@ -1554,11 +1791,12 @@ class ManimCompatMob(ManimMob):
         retired = [
             child
             for child in self.get_non_component_children()
-            if id(child) not in grafted
+            if id(child) not in grafted and not any(child is a for a in attached)
         ]
-        self.children[:] = list(self.components) + target_non_components
+        self.children[:] = list(self.components) + target_non_components + attached
         self.submobjects = target.submobjects
         self._parts_group = target._parts_group
+        self._parts_holder = target._parts_holder
         for name in ("_matching_tex_keys", "_matching_tex_batch"):
             if name in target.__dict__:
                 setattr(self, name, target.__dict__[name])
@@ -1763,6 +2001,19 @@ class ManimCompatMob(ManimMob):
                 f"{_MANIM_METHOD_HINTS[name]}. "
                 f"See the Manim migration guide for the full table."
             )
+        if name == "tracker" and isinstance(
+            self.__dict__.get("manim_mobject"), _manim.Variable
+        ):
+            raise UnsupportedFeatureError(
+                "A Variable's `tracker` drives an updater that only Manim's own "
+                "renderer runs, so setting it would change nothing here. For a "
+                "number that counts, use Algan's DecimalNumber with a tracker:\n\n"
+                "    x = mn.ValueTracker(0).spawn(animate=False)\n"
+                "    number = DecimalNumber(0, integer_places=2).spawn()\n"
+                "    number.add_updater(lambda mob, t: mob.set_value(x.get_value()))\n"
+                "    x.set_value(5)\n\n"
+                "To change the number at once, use `variable.value.set_value(5)`."
+            )
         if (
             name.startswith("_")
             or "manim_mobject" not in self.__dict__
@@ -1790,6 +2041,10 @@ class ManimCompatMob(ManimMob):
                 result = self._ask_each_frame(name, args, kwargs)
                 if result is not NotImplemented:
                     return result
+            if answer is None and name not in _QUERIES_ASKED_PER_FRAME:
+                _note_values_for_manim(
+                    self.scene.timeline_manager, (*args, *kwargs.values())
+                )
             # A delegated method can be saved and called later.  Parent edits may
             # happen between attribute lookup and invocation, so synchronize and
             # re-bind the Manim method at call time rather than relying on the
@@ -1806,12 +2061,14 @@ class ManimCompatMob(ManimMob):
                 *(to_manim(arg) for arg in args),
                 **{key: to_manim(value) for key, value in kwargs.items()},
             )
-            if result is self.manim_mobject:
+            if result is self.manim_mobject or result is None:
+                # Manim runs a Mobject's own updaters before the next frame, and
+                # some of them finish the edit: a Graph's edges follow the
+                # vertices that ``change_layout`` moved.
+                if self.manim_mobject.updaters:
+                    self.manim_mobject.update(dt=0, recursive=False)
                 self.sync_from_manim(before_source=before_source)
-                return self
-            if result is None:
-                self.sync_from_manim(before_source=before_source)
-                return None
+                return None if result is None else self
             after_topology = tuple(
                 (id(mob), tuple(id(child) for child in mob.submobjects))
                 for mob in self.manim_mobject.get_family()
@@ -2319,8 +2576,47 @@ TangentialArc.__signature__ = inspect.signature(_manim_arc.TangentialArc)
 # `from algan import *`. TangentialArc has always been `mn.`-only.
 
 
+def _note_tracker_read(tracker):
+    """Remember that an updater reads ``tracker``, and replay it per frame."""
+    timeline = tracker.scene.timeline_manager
+    timeline.replay_running_updater_one_frame_at_a_time()
+    if timeline.is_running_updater():
+        tracker.__dict__["_read_by_updater"] = True
+
+
+def _warn_if_set_before_spawn(tracker):
+    """Warn when setting a tracker an updater follows cannot be animated.
+
+    Manim never adds a tracker to the Scene, so a ported script does not spawn
+    it either. Setting it then takes effect at once and for the whole video:
+    what follows it stands at the last value from the first frame on.
+    """
+    if (
+        "_read_by_updater" not in tracker.__dict__
+        or "_warned_before_spawn" in tracker.__dict__
+        or tracker.is_spawned()
+        or tracker.scene.timeline_manager.is_running_updater()
+    ):
+        return
+    tracker.__dict__["_warned_before_spawn"] = True
+    name = type(tracker).__name__
+    warnings.warn(
+        f"This {name} has not been spawned, so set_value() changes it at once and "
+        "for the whole video: the updater that reads it sees only the last value. "
+        "Spawn it to have set_value() animate: "
+        f"`x = mn.{name}(0).spawn(animate=False)`. It draws nothing.",
+        AnimatedBeforeSpawnWarning,
+        stacklevel=_user_stacklevel(),
+    )
+
+
 class ValueTracker(Mob):
-    """A non-rendering Mob storing one animatable scalar."""
+    """A non-rendering Mob storing one animatable scalar.
+
+    Spawn it like any Mob, although it draws nothing: ``set_value`` animates only
+    a spawned one. ``spawn(animate=False)`` saves waiting for an entrance that
+    cannot be seen.
+    """
 
     def __init__(self, value=0.0, **kwargs):
         kwargs.setdefault("add_to_scene", False)
@@ -2328,6 +2624,10 @@ class ValueTracker(Mob):
         self.register_attrs_as_animatable("value", ValueTracker)
         tensor = torch.as_tensor(value, dtype=torch.get_default_dtype()).reshape(1, 1)
         self._init_default_attr("value", tensor)
+
+    @classmethod
+    def _from_manim(cls, manim_mobject, *, scene=None, add_to_scene=False):
+        return cls(manim_mobject.get_value(), scene=scene)
 
     def get_value(self):
         """The tracked value, as a float.
@@ -2337,7 +2637,7 @@ class ValueTracker(Mob):
         with it -- ``math.sin``, an f-string, an ``if``.
         """
         timeline = self.scene.timeline_manager
-        timeline.replay_running_updater_one_frame_at_a_time()
+        _note_tracker_read(self)
         values = self.value.reshape(-1)
         if timeline.is_replaying() and bool((values != values[0]).any()):
             # Frames with different values at once: an updater that first read
@@ -2348,6 +2648,8 @@ class ValueTracker(Mob):
         return float(values[0])
 
     def set_value(self, value):
+        """Change the value: over one second once spawned, at once before."""
+        _warn_if_set_before_spawn(self)
         value = torch.as_tensor(value, dtype=torch.get_default_dtype())
         # One value per frame when an updater sets it from its ``t``.
         self.value = (
@@ -2382,6 +2684,10 @@ class ComplexValueTracker(Mob):
         ).reshape(1, 2)
         self._init_default_attr("complex_value", tensor)
 
+    @classmethod
+    def _from_manim(cls, manim_mobject, *, scene=None, add_to_scene=False):
+        return cls(manim_mobject.get_value(), scene=scene)
+
     def get_value(self):
         """The tracked value, as a complex number.
 
@@ -2389,7 +2695,7 @@ class ComplexValueTracker(Mob):
         frame's value.
         """
         timeline = self.scene.timeline_manager
-        timeline.replay_running_updater_one_frame_at_a_time()
+        _note_tracker_read(self)
         values = self.complex_value.reshape(-1, 2)
         if timeline.is_replaying() and bool((values != values[:1]).any()):
             # As in ValueTracker.get_value.
@@ -2397,6 +2703,8 @@ class ComplexValueTracker(Mob):
         return complex(float(values[0, 0]), float(values[0, 1]))
 
     def set_value(self, value):
+        """Change the value: over one second once spawned, at once before."""
+        _warn_if_set_before_spawn(self)
         if isinstance(value, torch.Tensor) and value.numel() > 1:
             # One value per frame when an updater sets it from its ``t``.
             value = value.to(torch.complex64).reshape(-1, 1)

@@ -55,7 +55,7 @@ class _TypstSelection:
         _preserve_algan_state_unchanged_by_manim(self, before, target)
         previous, self.manim_mobject = self.manim_mobject, source
         _rebind_parts(self, previous, source)
-        return self.become(target, detach_history=False)
+        return self._become_conversion(target, before_source, source)
 
     def _setup_typst_parts(self, source, *, batch, parts=None):
         self._typst_parts = (

@@ -70,6 +70,7 @@ from algan.errors import (
     AlganConfigurationError,
     AlganWarning,
     InvalidColorError,
+    UnsupportedFeatureError,
     _in_algan,
 )
 from algan.geometry.geometry import (
@@ -80,6 +81,7 @@ from algan.geometry.geometry import (
     map_local_to_global_coords,
 )
 from algan.utils.animation_utils import animate_lagged_by_location
+from algan.utils.api_renames import _answers_manim_keywords
 from algan.utils.python_utils import integer_or_none
 from algan.utils.tensor_utils import (
     _NO_SOURCE,
@@ -154,6 +156,13 @@ class _GuardedName:
 
     def __set__(self, obj, value):
         raise AttributeError(self._message)
+
+
+def _broadcasts_to(value, current) -> bool:
+    """Whether ``value`` expands to ``current``'s shape without growing it."""
+    return value.dim() <= current.dim() and all(
+        a in (1, b) for a, b in zip(reversed(value.shape), reversed(current.shape))
+    )
 
 
 class _MissingMobAttribute(AttributeError):
@@ -276,6 +285,23 @@ def _validate_opacity(value, *, given=None, cast_from=_NO_SOURCE):
 #: (``algan.rendering.pass_identity.AUTO_ID_BASE`` is one more than this), so
 #: an authored index can never collide with an automatic one.
 _PASS_INDEX_MAX = 65535
+
+
+@contextlib.contextmanager
+def _writing_alpha(scene):
+    """Make color writes in ``scene`` set the alpha they carry, 1 included.
+
+    Elsewhere a color whose alpha is 1, as every named color's is, leaves the
+    alpha of a part whose fill or stroke opacity was chosen as it was
+    (:meth:`Mob._keep_explicit_alpha`). A fade through the color has to say that
+    it means the alpha, or such a part never comes back from 0.
+    """
+    previous = getattr(scene, "_writing_component_alpha", False)
+    scene._writing_component_alpha = True
+    try:
+        yield
+    finally:
+        scene._writing_component_alpha = previous
 
 
 def _validate_pass_index(value):
@@ -557,7 +583,10 @@ _MANIM_METHOD_HINTS = {
     "align_to": "align_with(mob, direction)",
     "scale_to_fit_width": "scale_to_width(...)",
     "scale_to_fit_height": "scale_to_height(...)",
-    "arrange": "move_next_to(...) on each Mob, or a Group's layout helpers",
+    "arrange": (
+        "group.arrange_in_line(...) or group.arrange_in_grid(...), or "
+        "move_next_to(...) on each Mob"
+    ),
     "animate": (
         "nothing -- Algan records animations from ordinary calls, so write "
         "`mob.move(RIGHT)` where Manim writes `self.play(mob.animate.shift(RIGHT))`"
@@ -567,6 +596,32 @@ _MANIM_METHOD_HINTS = {
     "restore": "become(the clone you saved)",
     "rotate_about_origin": "rotate(..., about=ORIGIN)",
     "flip": "rotate(180, axis)",
+    "stretch": "scale([2, 1, 1]), with a factor for each axis",
+    "width": "get_width()",
+    "height": "get_height()",
+    "get_x": "the `x` attribute",
+    "get_y": "the `y` attribute",
+    "get_z": "the `z` attribute",
+    "get_corner": "get_edge_point(UP + LEFT)",
+    "get_critical_point": "get_edge_point(direction), or get_center()",
+    "get_edge_center": "get_boundary_point(direction)",
+    "match_width": "scale_to_width(other.get_width())",
+    "match_height": "scale_to_height(other.get_height())",
+    "match_color": "set the `color` attribute to the other Mob's",
+    "replace": "move_to(other.get_center()) and scale_to_width(other.get_width())",
+    "generate_target": (
+        "clone(spawn=False) inside `with Off():`, change the clone, and pass it to "
+        "become(...)"
+    ),
+    "apply_function": "ApplyPointwiseFunction(mob, function)",
+    "apply_matrix": "ApplyMatrix(mob, matrix)",
+    "apply_complex_function": "ApplyComplexFunction(mob, function)",
+    "set_style": "set the `color`, `stroke_color` and `stroke_width` attributes",
+    "submobjects": "the `children` attribute",
+    "get_family": "get_descendants()",
+    "clear_updaters": "remove_all_updaters()",
+    "bring_to_front": "set the `z_index` attribute",
+    "bring_to_back": "set the `z_index` attribute",
 }
 
 
@@ -1138,6 +1193,12 @@ class Mob(
                 setattr(self, attr, getattr(target, attr))
         return self
 
+    def _stand_for_morph_target(self, target, counterparts):
+        """Take over what else ``target`` knew about itself, once this Mob has
+        become it. ``counterparts`` maps the ``id()`` of each non-component child
+        of ``target`` to the child of this Mob that became it.
+        """
+
     #: The adopted attributes a morph cannot *travel* through, as opposed to
     #: merely land on. Adopting one at the end of a recorded morph is not a
     #: change at the end of the morph: the whole timeline is recorded before
@@ -1258,6 +1319,39 @@ class Mob(
         tm.add_mob_attr(self, attr, cast_to_tensor(value))
         return self
 
+    def _init_cloned_attr(self, attr, value) -> bool:
+        """Store a copied attribute without the setter, where they come to the same.
+
+        A clone has no rows, children or lifespan yet when its attributes are
+        copied, so a setter seeds the rows with ``value``, works out the change
+        from ``value`` to ``value``, and applies it. For a ``basis`` that is an
+        inverse and two products, whose rounding also left the copy a few parts
+        in ten million off its source. It was three quarters of what a clone
+        cost. A setter that does anything more -- derived attributes, and
+        classes that override how an attribute is written -- still runs.
+        """
+        if (
+            _opt_disabled("clonedattrs")
+            or not isinstance(value, torch.Tensor)
+            or value.dim() != 3
+            or value.shape[0] != 1
+            or self._children
+            or type(self).set_animated_attribute is not Mob.set_animated_attribute
+        ):
+            return False
+        setter = getattr(inspect.getattr_static(type(self), attr, None), "fset", None)
+        if setter is None or not (
+            setter in (Mob.location.fset, Mob.basis.fset)
+            or getattr(setter, "_forwards_to_set_animated_attribute", False)
+        ):
+            return False
+        timeline = self.scene.timeline_manager
+        rows = timeline.attr_to_timeline.get(attr)
+        if rows is not None and self.id in rows.mob_id_to_inds:
+            return False
+        timeline.add_mob_attr(self, attr, value.as_subclass(torch.Tensor))
+        return True
+
     def _expand_batch_if_necessary(self, value: torch.Tensor) -> torch.Tensor:
         """Internal helper to expand a tensor's batch dimension if it's a singleton
         and the parent has a larger batch size.
@@ -1332,6 +1426,10 @@ class Mob(
         map: that descendant's rows come back owned by nobody (``-1``), which
         lets callers leave just those rows alone instead of giving up on the
         write. See :meth:`_distribute_over_packed_subtree`.
+
+        A Mob attached to the pack as a whole -- the label of a dot that three
+        glyphs became -- is no member's part, and follows the leading one: the
+        first, or after a morph the first that is not padding.
         """
         timeline = self.scene.timeline_manager.attr_to_timeline.get(key)
         if timeline is None or self.id not in timeline.mob_id_to_inds:
@@ -1342,10 +1440,18 @@ class Mob(
         # per cap, so its grandchildren have 2 * members blocks.
         root_rows = attr_ranges_for_mob(timeline, self).tensor()
         member_owners = {id(self): torch.arange(members, device=root_rows.device)}
+        attached = set()
         for parent in subtree:
             parent_owners = member_owners.get(id(parent))
             for child in parent.children:
                 sizes = child.parent_batch_sizes
+                if id(parent) in attached or (
+                    parent_owners is not None
+                    and (sizes is None or sizes.numel() != parent_owners.numel())
+                    and not any(child is part for part in parent.components)
+                ):
+                    attached.add(id(child))
+                    continue
                 member_owners[id(child)] = (
                     parent_owners.repeat_interleave(sizes.to(parent_owners.device))
                     if parent_owners is not None
@@ -1365,7 +1471,16 @@ class Mob(
                     continue
                 return None
             mob_rows = attr_ranges_for_mob(timeline, mob).tensor()
-            owner = member_owners.get(id(mob))
+            if id(mob) in attached:
+                lead = (self.__dict__.get("_morph_members") or (0,))[0]
+                owner = torch.full(
+                    (mob_rows.numel(),),
+                    lead if lead < members else 0,
+                    dtype=torch.long,
+                    device=mob_rows.device,
+                )
+            else:
+                owner = member_owners.get(id(mob))
             if owner is None or mob_rows.numel() != owner.numel():
                 if not partial:
                     return None
@@ -1563,9 +1678,11 @@ class Mob(
         :class:`~.Mob`
             This Mob, so calls can be chained.
         """
-        with Sync(animation_manager=self.animation_manager):
+        with (
+            _writing_alpha(self.scene),
+            Sync(animation_manager=self.animation_manager),
+        ):
             for d in self.get_descendants():
-                d._original_color_set_opacity_via_color = d.color
                 d.set_non_recursive(color=d.color.set_opacity(opacity))
         return self
 
@@ -1694,7 +1811,8 @@ class Mob(
             Defaults to False.
         direction
             Direction the wave travels, shape ``(*, 3)``. Defaults to ``None``,
-            meaning the Mob's own upward direction (bottom to top).
+            meaning the Mob's own upward direction (bottom to top), or its first
+            member's if it is a pack of several.
         lag_duration
             Seconds between the first part starting its pulse and the last one
             starting theirs. Defaults to ``1``.
@@ -1732,7 +1850,9 @@ class Mob(
             This Mob, so calls can be chained.
         """
         direction = (
-            self.get_up_direction()
+            # A pack has an up direction per member, and one wave crosses them
+            # all: it travels along the first one's.
+            self.get_up_direction()[..., :1, :]
             if direction is None
             else cast_to_direction("direction", direction)
         )
@@ -2173,6 +2293,24 @@ class Mob(
             self._note_absolute_target(attr, value, change, recursive)
         return self
 
+    def _unrecorded_and_unchanged(self, attr, value, current):
+        """Whether writing ``value`` over ``current`` would record and do nothing.
+
+        For the orientation of a Mob still being built. Turning it to where it
+        already is multiplied its basis by one worked out as an inverse times
+        itself, and turned its children by that: a few parts in ten million of
+        rounding, at half the cost of editing a Manim-backed Mob. A write to a
+        Mob on screen is recorded whatever it changes, since it takes its place
+        in the timeline.
+        """
+        return (
+            not _opt_disabled("unchangedbasis")
+            and value.device == current.device
+            and _broadcasts_to(value, current)
+            and torch.equal(value.expand_as(current), current)
+            and self._writes_are_unrecorded(attr)
+        )
+
     def _writes_immediately(self, attr):
         """Whether ``_apply_change`` would apply a write to ``attr`` at once.
 
@@ -2196,6 +2334,10 @@ class Mob(
         """
         if _opt_disabled("fastpath") or _opt_disabled("unrecordedset"):
             return False
+        return self._writes_are_unrecorded(attr)
+
+    def _writes_are_unrecorded(self, attr):
+        """The conditions of :meth:`_writes_immediately` but for its switches."""
         cls = type(self)
         if cls._apply_change is not Mob._apply_change:
             return False
@@ -2511,6 +2653,8 @@ class Mob(
         my_basis = self.get_animated_attribute(
             "basis", include_descendants=False, default=value, copy=False
         )
+        if self._unrecorded_and_unchanged("basis", value, my_basis):
+            return
         recursive = not self._prevent_recursive_sets
         timeline = self.scene.timeline_manager
         # A Mob scaled to nothing along an axis has a basis with no inverse,
@@ -2907,6 +3051,10 @@ class Mob(
         scale_coefficient = cast_to_tensor(scale_coefficient)
         basis = self.basis
         rows = unsquish(basis, -1, 3)
+        if self._unrecorded_and_unchanged(
+            "basis", scale_coefficient, rows.norm(p=2, dim=-1)
+        ):
+            return self
         directions = F.normalize(rows, p=2, dim=-1)
         # A row scaled to zero has no direction to scale along; take back the
         # one it had (see the basis setter).
@@ -2979,6 +3127,18 @@ class Mob(
             parts.extend(child.get_parts_as_mobs())
         return parts
 
+    @_answers_manim_keywords(
+        about_point=(
+            "it resizes a Mob about its own location. To resize it about a point "
+            "`p`, move it at the same time: `with Sync(): mob.scale(k); "
+            "mob.move_to(p + (mob.location - p) * k)`."
+        ),
+        about_edge=(
+            "it resizes a Mob about its own location. To keep an edge in place, "
+            "move the Mob at the same time: `p = mob.get_edge_point(LEFT)`, then "
+            "`with Sync(): mob.scale(k); mob.move_to(p + (mob.location - p) * k)`."
+        ),
+    )
     @_rejecting_timing_kwargs
     def scale(self, scale_factor: float | torch.Tensor, recursive: bool = True) -> Mob:
         """Resize the Mob relative to its current size.
@@ -3092,7 +3252,9 @@ class Mob(
 
         The animation recorded so far keeps playing -- it now belongs to a clone
         that despawns at this moment -- while this Mob continues with a clean
-        history from here. Use it before a change that cannot be interpolated
+        history from here. An animation that is still running at this moment
+        (``Sync`` and ``Lag`` start others alongside it) is carried over: this Mob
+        follows it to its end. Use it before a change that cannot be interpolated
         from the old value, because the two states have different shapes: for
         example raising a :class:`~algan.mobs.surfaces.surface.Surface`'s resolution, or a ``become`` between
         Mobs with different numbers of parts. Without detaching, the render-time
@@ -3110,8 +3272,25 @@ class Mob(
         -------
         :class:`~.Mob`
             This Mob, so calls can be chained.
+
+        Raises
+        ------
+        :class:`~algan.errors.UnsupportedFeatureError`
+            If this Mob is part of a larger one that keeps the history of all its
+            parts together, as a character of a :class:`~.Text` is, or has such
+            parts, as a :class:`~.DecimalNumber` does. Detach the larger Mob
+            instead; ``become`` works on either.
         """
+        if any(mob.data_sub_inds is not None for mob in self.get_descendants()):
+            raise UnsupportedFeatureError(
+                f"detach_history() cannot separate this {type(self).__name__} from "
+                "its history, because that is kept together with other parts of the "
+                "Mob it (or something below it) was taken from, as for one character "
+                "of a Text. Call it on the whole Mob instead. To turn just this part "
+                "into something else, use become(), which works on parts too."
+            )
         detach_time = self.animation_manager.context.timespan.current_time
+        detach_event = self.animation_manager.context.timespan.get_current_time()
         # Re-spawned below only if something here was on screen: a Mob that
         # was never spawned has no history to hand over, and spawning it here
         # put it on screen -- which is what ``become`` on an unspawned Mob did.
@@ -3133,11 +3312,14 @@ class Mob(
             # applications are re-targeted at the clone so that at render time
             # they replay onto the old rows.
             timeline = self.scene.timeline_manager
+            replaced = []
             for orig, clone in descendant_map.items():
-                for attr_timeline in timeline.attr_to_timeline.values():
+                for attr, attr_timeline in timeline.attr_to_timeline.items():
                     orig_inds = attr_timeline.mob_id_to_inds.get(orig.id)
                     if orig_inds is None:
                         continue
+                    attr_timeline.carried.pop(orig.id, None)
+                    replaced.append((orig, attr, orig_inds))
                     clone_inds = attr_timeline.mob_id_to_inds.get(clone.id)
                     if clone_inds is None:
                         # The clone allocated no rows for this attr; give it
@@ -3185,7 +3367,9 @@ class Mob(
             if was_spawned:
                 self.spawn(animate=False)
             timeline.register_updater_history_split(descendant_map)
-            return self
+        if was_spawned:
+            timeline.carry_unfinished(self, replaced, detach_event)
+        return self
 
     # Public properties that ``set`` would technically accept but that are
     # plumbing rather than animatable state.
@@ -3649,6 +3833,13 @@ class Mob(
         """
         if len(self) == 0:
             raise TypeError("Mob object is not iterable")
+        return self._view_of_members(item)
+
+    def _view_of_members(self, item):
+        """The view ``self[item]`` gives a batched Mob, whatever ``[]`` means to
+        its class: a Manim-compat Mob that a morph packed still answers ``[]``
+        by Manim's rules.
+        """
         # Every packed level works out its member offsets once, here on the
         # source, for each of its views to share. A plain walk of the levels
         # the view restricts (_set_data_sub_inds): each view bumps the

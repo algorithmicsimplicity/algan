@@ -15,14 +15,24 @@ import torch
 
 from algan import (
     BLUE,
+    DOWN,
+    GREEN,
     LEFT,
+    ORIGIN,
+    OUT,
     RIGHT,
+    UP,
     YELLOW,
+    Brace,
     Circle,
     Cylinder,
     DecimalNumber,
     Group,
     ImageMob,
+    LabeledDot,
+    Line,
+    MarkupText,
+    MathTex,
     Off,
     RegularPolygon,
     Scene,
@@ -653,3 +663,306 @@ def test_a_decimal_number_becomes_another_mob_from_the_digits_it_draws(scene):
     assert len(_drawn_member_widths(morphed, 0)) == 6
     assert min(_drawn_member_widths(morphed, 0)) > 0.01
     assert max(_drawn_member_widths(morphed, 1)) == pytest.approx(1.2, abs=0.01)
+
+
+def _shown_alphas(scene, times):
+    """Per time, the alpha of every circuit row any actor draws."""
+    scene.timeline_manager.set_state_to_times(torch.tensor(times))
+    rows = [
+        (actor.opacity[..., 0] * actor.grid.color[..., -1].amax(-1, keepdim=True))
+        for actor in scene.actors
+        if hasattr(actor, "control_points")
+    ]
+    return torch.cat(rows, -1)
+
+
+@pytest.mark.parametrize("later", ["become", "detach_history"])
+def test_glyphs_a_morph_grew_stay_in_the_frames_before_the_next_one(scene, later):
+    """REGRESSION. The glyphs a morph added vanished once the Mob morphed again.
+
+    ``become`` hands the frames already recorded to a copy of the Mob, and a
+    copy registers each part with the Scene as its source was registered. The
+    parts a morph grows are registered after they are built, which left them
+    marked as unregistered: the copy left them out, so the first morph of a
+    ``MathTex`` chain drew only the glyphs it had started with.
+    """
+    with Off():
+        tex = MathTex("x^2").spawn()
+    tex = tex.become(MathTex("x^2+1", add_to_scene=False))
+    settled = float(scene.animation_manager.context.timespan.current_time)
+    scene.wait(1)
+    grown = int((_shown_alphas(scene, [settled + 0.5]) > 0.99).sum())
+    scene.timeline_manager.clear_buffers()
+
+    if later == "become":
+        tex.become(MathTex("y", add_to_scene=False))
+    else:
+        tex.detach_history()
+
+    assert grown == 4
+    assert int((_shown_alphas(scene, [settled + 0.5]) > 0.99).sum()) == grown
+
+
+@pytest.mark.parametrize(
+    "make_middle",
+    [
+        lambda: Text("abc", add_to_scene=False),
+        lambda: Tex("ab", "c", add_to_scene=False),
+        lambda: DecimalNumber(3.14, add_to_scene=False),
+    ],
+    ids=["text", "tex", "number"],
+)
+@pytest.mark.parametrize(
+    "make_last",
+    [
+        lambda: MathTex("x+1", add_to_scene=False),
+        lambda: Circle(add_to_scene=False),
+        lambda: Sphere(add_to_scene=False),
+    ],
+    ids=["mathtex", "circle", "sphere"],
+)
+def test_a_shape_that_became_text_can_become_something_else(
+    scene, make_middle, make_last
+):
+    """REGRESSION. A lone shape that had become glyphs raised on its next morph.
+
+    It held a row per glyph but still described itself as one circuit, so
+    anything that asked it for its members failed: the next ``become``, and
+    indexing or scaling it.
+    """
+    with Off():
+        mob = Square().spawn()
+    mob = mob.become(make_middle())
+    mob.scale(0.5)
+    mob = mob.become(make_last())
+    end = float(scene.animation_manager.context.timespan.current_time)
+    scene.wait(1)
+
+    assert int((_shown_alphas(scene, [end - 2.5]) > 0.99).sum()) >= 3
+
+
+def test_a_circuit_a_morph_packed_is_indexed_per_glyph(scene):
+    with Off():
+        circuit = Square().spawn()
+        target = Text("abc", add_to_scene=False)
+        packed = circuit.become(target)
+        glyphs = next(
+            mob
+            for mob in packed.get_descendants(include_self=True)
+            if hasattr(mob, "control_points") and mob.location.shape[-2] == 3
+        )
+
+    assert len(glyphs) == 3
+    wanted = target._character_batch
+    for index in range(3):
+        assert torch.allclose(
+            glyphs[index].get_center(), wanted[index].get_center(), atol=1e-4
+        )
+
+
+def _glyph_centers(text):
+    return torch.cat(
+        [text[i].get_center().reshape(-1, 3)[:1] for i in range(len(text))]
+    )
+
+
+@pytest.mark.parametrize(
+    ("make_source", "make_target"),
+    [
+        (Square, lambda: Text("abc", add_to_scene=False)),
+        (Sphere, lambda: Text("abc", add_to_scene=False)),
+        (
+            lambda: Group(Circle(), Square()),
+            lambda: Text("abc", add_to_scene=False),
+        ),
+        (lambda: Text("hello"), lambda: Text("abc", add_to_scene=False)),
+        (lambda: Text("abc"), lambda: Text("hello", add_to_scene=False)),
+        (
+            lambda: Tex("ab", "c", "de"),
+            lambda: Tex("x", "yz", add_to_scene=False),
+        ),
+    ],
+    ids=["square", "sphere", "group", "shorter", "longer", "segments"],
+)
+@pytest.mark.parametrize("minimize_movement", [False, True])
+def test_indexing_what_became_text_gives_the_glyphs_on_screen(
+    scene, make_source, make_target, minimize_movement
+):
+    """REGRESSION. ``text[i]`` after a morph was not glyph ``i`` of the target.
+
+    What another kind of Mob became kept the glyph views of the hidden template
+    the morph had copied, so ``text[0].color = RED`` recorded an animation of
+    nothing. A longer text kept views of the glyphs that had shrunk away:
+    ``len`` counted them, and ``text[1]`` could be one.
+    """
+    with Off():
+        source = make_source().spawn()
+        target = make_target()
+        text = source.become(target, minimize_movement=minimize_movement)
+
+    assert len(text) == len(target)
+    assert torch.allclose(_glyph_centers(text), _glyph_centers(target), atol=0.02)
+    on_screen = {actor.id for actor in scene.actors if actor.is_spawned()}
+    for i in range(len(text)):
+        glyph = text[i].children[0]
+        assert glyph.id in on_screen
+        # The outline a view reaches is the one drawn at its place.
+        outline = glyph.control_points.location.reshape(-1, 3)
+        wanted = target[i].children[0].control_points.location.reshape(-1, 3)
+        assert torch.allclose(outline.amin(0), wanted.amin(0), atol=0.02)
+        assert torch.allclose(outline.amax(0), wanted.amax(0), atol=0.02)
+    if isinstance(target, Tex) and hasattr(target, "segment_starts"):
+        for segment in range(len(target.segment_starts)):
+            assert torch.allclose(
+                text.get_segment(segment).get_center(),
+                target.get_segment(segment).get_center(),
+                atol=0.02,
+            )
+
+
+def test_indexing_a_text_that_became_a_text_that_became_a_shape(scene):
+    with Off():
+        text = Text("abc").spawn()
+        text = text.become(Square(add_to_scene=False))
+        text = text.become(Text("xy", add_to_scene=False))
+        text = text.become(Text("wxyz", add_to_scene=False))
+        text = text.become(Text("ab", add_to_scene=False))
+        wanted = _glyph_centers(Text("ab", add_to_scene=False))
+
+    assert len(text) == 2
+    assert torch.allclose(_glyph_centers(text), wanted, atol=0.02)
+
+
+def _drawn_glyphs(text):
+    """``(centre x, colour)`` of every glyph a text draws, left to right."""
+    circuit = text._character_batch
+    sizes = circuit.control_points.parent_batch_sizes.tolist()
+    outlines = torch.split(circuit.control_points.location[0], sizes)
+    colors = circuit.grid.color[0]
+    drawn = []
+    for i, outline in enumerate(outlines):
+        low, high = outline.amin(0), outline.amax(0)
+        if float((high - low).norm()) > 1e-3:
+            color = [round(float(channel), 3) for channel in colors[i][:3]]
+            drawn.append((float((low + high)[0]) / 2, color))
+    return sorted(drawn)
+
+
+def _spread_text(characters, colors, places):
+    text = Text(characters, add_to_scene=False)
+    for glyph, color, place in zip(text, colors, places):
+        glyph.color = color
+        glyph.move(place)
+    return text
+
+
+@pytest.mark.parametrize("source", ["abc", "abcde", "ab"])
+def test_minimize_movement_keeps_a_texts_colors_on_their_glyphs(scene, source):
+    """REGRESSION. ``minimize_movement`` re-paired glyphs' rows, not outlines.
+
+    The colours and pivots went to the nearest glyph while the outlines stayed
+    in reading order, so a morph ended on red where the target was blue, and no
+    glyph's path got any shorter.
+    """
+    colors = [BLUE, YELLOW, GREEN]
+    places = [RIGHT * 4, UP * 0, LEFT * 4]
+    with Off():
+        text = Text(source).spawn()
+        target = _spread_text("xyz", colors, places)
+        result = text.become(target, minimize_movement=True)
+
+    got, wanted = _drawn_glyphs(result), _drawn_glyphs(target)
+    assert [color for _, color in got] == [color for _, color in wanted]
+    assert torch.allclose(
+        torch.tensor([x for x, _ in got]),
+        torch.tensor([x for x, _ in wanted]),
+        atol=0.02,
+    )
+    # A glyph turns about its own centre, not another's.
+    for glyph, wanted_glyph in zip(result, target):
+        assert torch.allclose(
+            glyph.children[0].location, wanted_glyph.children[0].location, atol=0.02
+        )
+
+
+def test_minimize_movement_shortens_the_paths_of_a_texts_glyphs(scene):
+    with Off():
+        text = Text("abc").spawn()
+        # The target's glyphs stand in the reverse order.
+        target = _spread_text("abc", [BLUE] * 3, [RIGHT * 4, UP * 0, LEFT * 4])
+    start = float(scene.animation_manager.context.timespan.current_time)
+    with Sync(runtime=1.0):
+        result = text.become(target, minimize_movement=True)
+    circuit = result._character_batch
+    _at(scene, circuit, [start, start + 1.0])
+    sizes = circuit.control_points.parent_batch_sizes.tolist()
+    xs = torch.stack(
+        [
+            outline[..., 0].mean(-1)
+            for outline in torch.split(circuit.control_points.location, sizes, -2)
+        ],
+        -1,
+    )
+    # Left stays left and right stays right.
+    assert xs[0].argsort().tolist() == xs[1].argsort().tolist()
+
+
+def test_a_color_wave_crosses_a_pack(scene):
+    """REGRESSION. A pack has an up direction per member, and the wave raised."""
+    with Off():
+        square = Text("abc").spawn().become(Square(add_to_scene=False))
+    start = float(scene.animation_manager.context.timespan.current_time)
+    square.wave_color(BLUE)
+    assert scene.animation_manager.context.timespan.current_time > start
+
+
+@pytest.mark.parametrize(
+    "operate",
+    [
+        lambda mob: mob.move(UP),
+        lambda mob: mob.rotate(90, OUT),
+        lambda mob: mob.scale(2),
+        lambda mob: mob.orbit(90, OUT, about=ORIGIN),
+    ],
+    ids=["move", "rotate", "scale", "orbit"],
+)
+def test_the_label_of_what_glyphs_became_moves_with_it(scene, operate):
+    """REGRESSION. The dot three glyphs became is a pack of three, and its label
+    belongs to none of them: every recursive write on the result raised.
+    """
+    boxes = []
+    for morph in (False, True):
+        with Off():
+            mob = LabeledDot("a").move(RIGHT)
+            if morph:
+                mob = Text("xyz").spawn().become(mob)
+            else:
+                mob.spawn()
+            operate(mob)
+        outlines = [
+            part.control_points.location[0]
+            for part in mob.get_descendants()
+            if hasattr(part, "control_points")
+        ]
+        # The dot and the letter; what holds the letter draws nothing itself.
+        outlines = [o for o in outlines if float((o.amax(0) - o.amin(0)).norm()) > 1e-3]
+        assert len(outlines) == 2
+        boxes.append(
+            torch.stack([edge for o in outlines for edge in (o.amin(0), o.amax(0))])
+        )
+    assert torch.allclose(*boxes, atol=0.02)
+
+
+@pytest.mark.parametrize("target", [Text, MarkupText])
+def test_indexing_the_text_a_manim_mob_became(scene, target):
+    """REGRESSION. ``[]`` on the brace means a Manim part, and the glyphs were
+    looked up with it: ``[0]`` was the whole text and ``[1]`` raised.
+    """
+    with Off():
+        text = Brace(Line(LEFT, RIGHT), DOWN).spawn().become(target("abc"))
+        fresh = target("abc")
+        for glyph, wanted in zip(text, fresh):
+            assert torch.allclose(glyph.get_center(), wanted.get_center(), atol=0.02)
+        others = text[1:].get_center()
+        text[0].move(UP)
+        assert torch.allclose(text[1:].get_center(), others)

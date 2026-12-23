@@ -21,12 +21,19 @@ batch's last frame on every frame, and ``become`` into it failed.
 
 from __future__ import annotations
 
+import warnings
+
 import pytest
 import torch
 
 import algan
 import algan.manim as mn
-from algan.errors import AlganConfigurationError, UnsupportedFeatureError
+from algan.errors import (
+    AlganConfigurationError,
+    NeverSpawnedMobWarning,
+    UnsupportedFeatureError,
+    UnsupportedFeatureWarning,
+)
 from algan.settings.video_settings import SMOKE_TEST
 
 FRAMES = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0])
@@ -273,7 +280,11 @@ def test_become_inside_an_updater_morphs_the_mob_in_place(tmp_path):
         torch.testing.assert_close(corners.amax(-2), ends.amax(-2))
         scene.timeline_manager.clear_buffers()
 
-        result = scene.save_video(tmp_path / "redrawn.mp4", SMOKE_TEST)
+        with warnings.catch_warnings():
+            # The first Line, built as the updater was added, was reported as a
+            # Mob somebody forgot to spawn.
+            warnings.simplefilter("error", NeverSpawnedMobWarning)
+            result = scene.save_video(tmp_path / "redrawn.mp4", SMOKE_TEST)
 
     assert result.status == "rendered"
 
@@ -328,3 +339,67 @@ def test_materializing_frames_leaves_the_context_tree_as_it_was():
             )
             scene.timeline_manager.clear_buffers()
         assert (len(root.child_contexts), len(root.new_mobs)) == before
+
+
+def _grow_a_group(mob, value):
+    count = 1 + int(value * 3.01)
+    squares = [algan.Square().scale(0.3) for _ in range(count)]
+    mob.become(algan.Group(*squares).arrange_in_line(algan.RIGHT))
+
+
+def _grow_a_dashed_line(mob, value):
+    mob.become(mn.DashedLine(algan.ORIGIN, algan.RIGHT * (0.5 + 3 * value)))
+
+
+@pytest.mark.parametrize(
+    ("build", "grow"),
+    [
+        (lambda: algan.Group(algan.Square().scale(0.3)), _grow_a_group),
+        (
+            lambda: mn.DashedLine(algan.ORIGIN, algan.RIGHT * 0.5),
+            _grow_a_dashed_line,
+        ),
+    ],
+)
+def test_a_mob_gaining_parts_in_an_updater_is_explained(build, grow):
+    """REGRESSION. The new parts were not drawn, and their rows went with the
+    batch while the Mob kept them as children: the next batch failed on
+    "location must be a 3-D vector ... got None".
+    """
+    with algan.Scene(SMOKE_TEST) as scene:
+        value = mn.ValueTracker(0).spawn(animate=False)
+        mob = build().spawn(animate=False)
+        before = [part.id for part in mob.get_descendants()]
+        mob.add_updater(lambda m, t: grow(m, value.get_value()))
+        value.set_value(1)
+        with pytest.raises(UnsupportedFeatureError, match="parts to spare"):
+            list(scene.get_frames(0, 6))
+        assert [part.id for part in mob.get_descendants()] == before
+
+
+def test_a_mob_can_lose_parts_in_an_updater():
+    """What that error suggests."""
+    with algan.Scene(SMOKE_TEST) as scene:
+        value = mn.ValueTracker(0).spawn(animate=False)
+        dash = mn.DashedLine(algan.ORIGIN, algan.RIGHT * 3.5).spawn(animate=False)
+        dash.add_updater(
+            lambda m, t: _grow_a_dashed_line(m, 1 - float(value.get_value()))
+        )
+        value.set_value(1)
+        frames = torch.cat([frame.cpu() for frame in scene.get_frames(0, 6)])
+        lit = (frames[..., :3].float().mean(-1) > 40).sum((-1, -2)).tolist()
+        assert lit[0] > 3 * lit[-1] > 0
+        assert all(a >= b for a, b in zip(lit, lit[1:]))
+
+
+def test_becoming_another_kind_of_mob_in_a_render_warns():
+    with algan.Scene(SMOKE_TEST) as scene:
+        square = algan.Square().spawn(animate=False)
+        square.add_updater(
+            lambda m, t: m.become(
+                algan.Square() if float(t.max()) < 0.5 else algan.Text("abc")
+            )
+        )
+        algan.Scene.wait(1)
+        with pytest.warns(UnsupportedFeatureWarning, match="Square into Text"):
+            list(scene.get_frames(0, 6))

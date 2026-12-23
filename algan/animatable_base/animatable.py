@@ -27,10 +27,12 @@ import inspect
 import re
 import types
 import warnings
+import weakref
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 from functools import wraps
+from itertools import islice
 
 import torch
 
@@ -67,6 +69,7 @@ from algan.errors import (
     DespawnedMobWarning,
     HierarchyError,
     NeverVisibleMobWarning,
+    UnsupportedFeatureError,
     _user_location,
     _user_stacklevel,
     _warn_at,
@@ -115,6 +118,10 @@ _CLONE_SKIPPED_KEYS = frozenset(
         # does not share.
         "_rest_shape",
         "_collapse",
+        # What became of this very Mob (_note_replaced_by), not of its copy.
+        "_replaced_by",
+        "_replacement_returned",
+        "_warned_off_screen",
         # Whom a render stand-in draws for (pass_identity.render_identity): a
         # clone is a new object, and deep-copying the reference would clone
         # that other Mob's whole hierarchy besides.
@@ -267,6 +274,19 @@ def _animated_args_caster(func, animated_args):
     return cast
 
 
+_NOT_GIVEN = object()
+
+#: What a generated ``set_<attr>`` answers to keywords Manim's setters and
+#: ``move_to`` take. ``move_to`` hands its extra keywords to ``set_location``.
+_SETTER_KEYWORD_ANSWERS = {
+    "family": "Algan spells it `recursive`. Pass `recursive=` instead.",
+    "aligned_edge": (
+        "place the Mob, then line the edges up with "
+        "`mob.align_with(other, LEFT, anchor='boundary')`."
+    ),
+}
+
+
 def _rejecting_timing_kwargs(func):
     """Answer a timing keyword on a method that has no ``**kwargs`` to catch it.
 
@@ -409,6 +429,7 @@ def animated_function(
                 # anything the replay would not; this is the last point a Mob
                 # can still bring its own rows up to date first.
                 self._before_recorded_call()
+                _warn_if_off_screen(self, func)
                 with AnimationContext(animation_manager=self.animation_manager):
                     kwargs = prepare_kwargs(
                         self, func, args, kwargs, animated_args, unique_args
@@ -454,6 +475,37 @@ def animated_function(
     if function:
         return _decorate(function)
     return _decorate
+
+
+def _warn_if_off_screen(mob, func):
+    """Warn when a script animates a Mob that has already left the video.
+
+    Such a call is recorded, takes its time and draws nothing. By far the
+    commonest way there is ``mob.become(other)`` with the returned Mob thrown
+    away: ``become`` usually puts a new Mob on screen, and every later line
+    about ``mob`` then animates the one it retired.
+
+    Reported once per Mob, and only while the script is being recorded: an
+    updater goes on running for a Mob that has left, and may not warn once per
+    frame about it.
+    """
+    if not hasattr(mob, "_has_left_the_video") or "_warned_off_screen" in mob.__dict__:
+        return
+    timeline = mob.scene.timeline_manager
+    if timeline.is_replaying() or timeline.is_running_updater():
+        return
+    if not mob._has_left_the_video():
+        return
+    object.__setattr__(mob, "_warned_off_screen", True)
+    name = func.__name__
+    call = "Animating" if name.startswith("_") else f"{name}() on"
+    warnings.warn(
+        f"{call} {mob._describe()} draws nothing: {mob._describe_departure()}. "
+        f"The animation is still recorded, so the video shows a pause where it "
+        f"plays.{mob._departure_advice()}",
+        DespawnedMobWarning,
+        stacklevel=_user_stacklevel(),
+    )
 
 
 def _note_animated_call_before_spawn(mob, func):
@@ -698,7 +750,7 @@ class Animatable:
         # show, and its parts must not register themselves into the render.
         self._added_to_scene = bool(add_to_scene)
         if add_to_scene:
-            self.scene.add_actor(self)
+            self.scene._register_actor(self)
 
         if animation_manager is None:
             animation_manager = scene.animation_manager
@@ -1300,17 +1352,32 @@ class Animatable:
             return None
         if kind == "set":
 
-            def setattr_general(value, attr=attr, self=self, recursive=True, **kwargs):
+            def setattr_general(
+                value=_NOT_GIVEN, attr=attr, self=self, recursive=True, **kwargs
+            ):
+                # ``set_color(color=RED)``, as Manim's own setter is written.
+                if value is _NOT_GIVEN and attr in kwargs:
+                    value = kwargs.pop(attr)
                 if kwargs:
                     # ``mob.move(RIGHT, runtime=2)`` lands here via
                     # move -> move_to -> set_location. Catch the Manim timing
                     # idiom with a message that names the fix; re-raise anything
                     # else so genuine typos keep failing.
                     _reject_context_kwargs(kwargs)
+                    keyword = next(iter(kwargs))
+                    answer = _SETTER_KEYWORD_ANSWERS.get(keyword)
+                    if answer is not None:
+                        owner = (
+                            "move_to" if keyword == "aligned_edge" else f"set_{attr}"
+                        )
+                        raise AlganConfigurationError(
+                            f"{owner}() has no `{keyword}` argument: {answer}"
+                        )
                     raise TypeError(
-                        f"set_{attr}() got an unexpected keyword argument "
-                        f"'{next(iter(kwargs))}'"
+                        f"set_{attr}() got an unexpected keyword argument '{keyword}'"
                     )
+                if value is _NOT_GIVEN:
+                    raise TypeError(f"set_{attr}() needs the value to set")
                 if recursive:
                     self.__setattr__(attr, value)
                 else:
@@ -1414,6 +1481,15 @@ class Animatable:
         inds = attr_timeline.mob_id_to_inds[self.id]
         if inds.shape[0] == value.shape[-2]:
             attr_timeline.modify(inds, value)
+            attr_timeline.carry_to_new_rows(self.id)
+        elif self.data_sub_inds is not None:
+            raise UnsupportedFeatureError(
+                f"This {type(self).__name__} is a part of a larger Mob, as text[0] is "
+                "of its text, and cannot be given a new shape in place: its points "
+                "are kept together with the other parts'. If this came from "
+                "become(..., detach_history=False), leave detach_history out and go "
+                "on with the Mob that become() returns."
+            )
         else:
             attr_timeline.add(self, value, overwrite=True)
         self.batch_size = max(self.batch_size, value.shape[-2])
@@ -1461,8 +1537,33 @@ class Animatable:
         cache = getattr(self, "_subtree_spawn_cache", None)
         if cache is not None and cache[0] == version:
             return cache[1]
-        spawned = any(child.is_spawned_in_subtree() for child in children)
-        object.__setattr__(self, "_subtree_spawn_cache", (version, spawned))
+        # A subtree none of whose Mobs had spawned, and in which none has since,
+        # can only have gained a spawned one among the Mobs added to it. Its
+        # descendant list grows in place (MobHierarchyMixin.add_children), so
+        # those are the ones past the end of what was checked: asking every
+        # member again made a loop of ``group.add`` quadratic.
+        listed = (
+            self._cached_descendants() if hasattr(self, "_cached_descendants") else None
+        )
+        checked = 0
+        if (
+            listed is not None
+            and cache is not None
+            and not cache[1]
+            and cache[0][1] == version[1]
+            and cache[2] is listed
+        ):
+            checked = cache[3]
+        spawned = (
+            any(child.is_spawned_in_subtree() for child in children)
+            if listed is None
+            else any(mob.is_spawned() for mob in islice(listed, checked, None))
+        )
+        object.__setattr__(
+            self,
+            "_subtree_spawn_cache",
+            (version, spawned, listed, 0 if listed is None else len(listed)),
+        )
         return spawned
 
     def is_despawned(self) -> bool:
@@ -1479,6 +1580,79 @@ class Animatable:
         if self.lifespan.end() >= 0:
             return True
         return self.data_sub_inds is not None and self._packed_rows_despawned()
+
+    def _has_left_the_video(self):
+        """Whether this Mob was on screen, and nothing of it is any longer.
+
+        Unlike :meth:`is_despawned` this looks through a container to its
+        members: a despawned Group that a live Mob was attached to still draws
+        it, and a view such as ``text[0]`` never spawns itself but is on screen
+        while its glyphs are. A despawn that ends later than now -- the other
+        half of a ``Sync`` -- has not happened yet, and glyphs despawned on
+        their own count as present, since their pack keeps no time for them.
+        """
+        if self.is_spawned() and self.lifespan.end() < 0:
+            return False
+        now = self.animation_manager.context.timespan.current_time
+        seen_any = False
+        stack, seen = [self], set()
+        while stack:
+            node = stack.pop()
+            if id(node) in seen:
+                continue
+            seen.add(id(node))
+            if node.is_spawned():
+                seen_any = True
+                end = node.lifespan.end()
+                if end < 0 or end > now + 1e-6:
+                    return False
+            stack.extend(node.children)
+        return seen_any
+
+    def _note_replaced_by(self, replacement, *, returned=True):
+        """Remember that ``become`` put ``replacement`` on screen for this Mob.
+
+        ``returned`` is False for a morph asked to keep this Mob
+        (``detach_history=False``) that could not: it returned this Mob all the
+        same.
+
+        Also noted on everything under it that left with it, so a handle the
+        script kept to a member is told the same. Held weakly: this only words
+        a warning.
+        """
+        reference = weakref.ref(replacement)
+        for node in self.get_descendants():
+            if node is not replacement and node._has_left_the_video():
+                object.__setattr__(node, "_replaced_by", reference)
+                object.__setattr__(node, "_replacement_returned", returned)
+
+    def _describe_departure(self):
+        """Why this Mob is off screen, as a clause for a warning."""
+        reference = self.__dict__.get("_replaced_by")
+        if reference is None:
+            return "it has been despawned"
+        replacement = reference()
+        what = "" if replacement is None else f", a {replacement._describe()}"
+        if not self.__dict__.get("_replacement_returned", True):
+            return (
+                "become(..., detach_history=False) could not turn it into another "
+                f"kind of Mob in place, and dissolved it into a new one{what}"
+            )
+        return f"become() replaced it with the Mob it returned{what}"
+
+    def _departure_advice(self):
+        """What to do instead, as a sentence for a warning. May be empty."""
+        if self.__dict__.get("_replaced_by") is None:
+            return ""
+        drop = (
+            ""
+            if self.__dict__.get("_replacement_returned", True)
+            else " Leave detach_history out."
+        )
+        return (
+            f"{drop} Keep what become() returns and animate that: "
+            "`mob = mob.become(other)`."
+        )
 
     def _packed_rows_despawned(self):
         timeline = self.scene.timeline_manager
@@ -1916,7 +2090,7 @@ class Animatable:
         )
         object.__setattr__(clone, "_added_to_scene", bool(registered))
         if add_to_scene:
-            self.scene.add_actor(clone)
+            self.scene._register_actor(clone)
             self.animation_manager.context.add_mob(clone)
         children = (
             list(object.__getattribute__(self, "children"))
@@ -1995,7 +2169,9 @@ class Animatable:
         clone._generate_animatable_attr_set_get_methods(self._held_accessor_attrs())
         if clone_data:
             for attr in self.animatable_attrs:
-                setattr(clone, attr, getattr(self, attr, None))
+                value = getattr(self, attr, None)
+                if not clone._init_cloned_attr(attr, value):
+                    setattr(clone, attr, value)
         if self.is_spawned() and spawn:
             clone.spawn(animate_creation)
         if copy_recursive:
@@ -2013,6 +2189,14 @@ class Animatable:
                     object.__delattr__(clone, "_assembling_view")
         clone.components = component_clones
         return clone
+
+    def _init_cloned_attr(self, attr, value) -> bool:
+        """Store ``value`` as this new clone's ``attr``, if that is all a write does.
+
+        False when it is not, and the caller has to assign it.
+        :class:`~algan.animatable_base.mob.Mob` says when it is.
+        """
+        return False
 
     def _before_recorded_call(self):
         """Called before one of this Mob's animated functions is recorded.
@@ -2119,6 +2303,17 @@ class Animatable:
                         continue
                     d.batch_size = max(c.batch_size, dloc.shape[-2])
                 d.data_sub_inds = None
+            if (
+                add_to_scene
+                and not self.__dict__.get("_added_to_scene", True)
+                and not self.is_spawned_in_subtree()
+                and hasattr(c, "_register_hierarchy_for_render")
+            ):
+                # The copy of a Mob built with ``add_to_scene=False``. Each part
+                # above was registered as its source was, and these were left
+                # out only because the whole Mob was: a copied Text had a Scene
+                # that knew the Text and none of its glyphs, and drew nothing.
+                c._register_hierarchy_for_render(c)
         return c
 
     @_rejecting_timing_kwargs
@@ -2435,12 +2630,39 @@ class Animatable:
             This object, so calls can be chained.
         """
         if self.is_despawned():
+            self._warn_if_replacement_stays()
             return self
         live = self._live_subtree()
         self._destroy_recursive(animate)
         self.animation_manager.context.on_destroy(self)
         self._warn_if_never_visible(live)
         return self
+
+    def _warn_if_replacement_stays(self):
+        """Warn that despawning a Mob ``become`` retired leaves the result.
+
+        Despawning twice is harmless and silent, but here the script means the
+        shape on screen, which is another Mob's.
+        """
+        reference = self.__dict__.get("_replaced_by")
+        replacement = None if reference is None else reference()
+        timeline = self.scene.timeline_manager
+        if (
+            replacement is None
+            or "_warned_off_screen" in self.__dict__
+            or replacement._has_left_the_video()
+            or timeline.is_replaying()
+            or timeline.is_running_updater()
+        ):
+            return
+        object.__setattr__(self, "_warned_off_screen", True)
+        warnings.warn(
+            f"despawn() on {self._describe()} did nothing: "
+            f"{self._describe_departure()}, which stays on screen."
+            f"{self._departure_advice()}",
+            DespawnedMobWarning,
+            stacklevel=_user_stacklevel(),
+        )
 
     def _live_subtree(self):
         """This subtree's spawned, not yet despawned Mobs, in pre-order.

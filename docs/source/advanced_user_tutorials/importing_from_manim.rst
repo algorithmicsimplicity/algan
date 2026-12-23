@@ -109,7 +109,9 @@ The same goes for what you hand to a Manim-backed class. In
 and editing ``a`` edits the group on screen. So do a ``Table``'s labels, the
 entries of a ``MobjectMatrix``, a ``LabeledDot``'s label and the label
 ``get_graph_label`` places. A Mob that is already spawned is left where it is,
-and the group draws a copy of it.
+and the group draws a copy of it. To move or arrange Mobs that are on screen, put
+them in Algan's :class:`~algan.mobs.group.Group` instead: ``Group(a, b).move(UP)``
+moves ``a`` and ``b`` themselves.
 
 Importing a finished Manim diagram
 ==================================
@@ -289,6 +291,32 @@ arguments (``x_length``, ``y_length``).
     plane.rotate(30, UP)
 
     Scene.save_video()
+
+A method Algan has a version of (``move``, ``scale``, ``rotate``,
+``set_color``) records an animation, as it does on any other Mob. One that only
+Manim has (``shift``, ``stretch``, ``apply_matrix``, ``change_layout``) changes
+the Mob at once, as it does in Manim without ``.animate``. To animate such a
+change, make it on a copy and morph into the copy:
+
+.. algan:: ImportingAnimatedManimEdit
+
+    from algan import *
+
+    plane = NumberPlane().scale(0.7).spawn()
+
+    target = plane.clone(spawn=False)
+    target.apply_matrix([[1, 0.5], [0, 1]])
+    plane = plane.become(target)
+
+    Scene.save_video()
+
+A Graph's edges follow its vertices after ``change_layout``. When you move a
+vertex yourself, an updater keeps the edges attached while it travels:
+
+.. code-block:: python
+
+    graph.add_updater(lambda graph, t: graph.update_edges(graph))
+    graph.vertices[1].move(RIGHT)
 
 See Also
 ========

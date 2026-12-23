@@ -12,7 +12,8 @@ import pytest
 import torch
 
 import algan.manim as mn
-from algan import LEFT, RED, RIGHT, UP, Scene
+from algan import LEFT, RED, RIGHT, SMOKE_TEST, UP, Group, Scene
+from algan.errors import NeverSpawnedMobWarning
 
 
 def _center(mob):
@@ -107,6 +108,22 @@ def test_a_mob_already_on_screen_is_not_taken_in():
         assert not circle.parents
         assert circle not in frame.get_descendants()
         assert circle not in group.get_descendants()
+
+
+def test_moving_a_manim_group_of_shown_mobs_is_explained(tmp_path):
+    """It moves copies, and only the render could say so: it said the VGroup was
+    never spawned, which it need not be in Manim.
+    """
+    with Scene() as scene:
+        a, b = mn.Circle().spawn(animate=False), mn.Square().spawn(animate=False)
+        mn.VGroup(a, b).arrange(RIGHT)
+        with pytest.warns(NeverSpawnedMobWarning, match=r"use Algan's `Group\(a, b\)`"):
+            scene.save_video(tmp_path / "copies.mp4", SMOKE_TEST)
+
+    with Scene():
+        a, b = mn.Circle().spawn(animate=False), mn.Square().spawn(animate=False)
+        Group(a, b).arrange_in_line(RIGHT)
+        assert _center(a)[0] < -0.5 < 0.5 < _center(b)[0]
 
 
 def test_a_reference_group_leaves_its_members_alone():

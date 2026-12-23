@@ -682,11 +682,18 @@ def _render_scene_to_file(
                 # precisely so its owner can be picked out of a crowd -- while
                 # unnamed ones collapse to their class as before.
                 kinds = ", ".join(sorted({m._describe() for m in never_spawned}))
+                copies = (
+                    " A `mn.VGroup` of Mobs that are already on screen holds copies "
+                    "of them, so moving it moves nothing you can see: to move those "
+                    "Mobs together, use Algan's `Group(a, b)`."
+                    if any("_copies_shown_mobs" in m.__dict__ for m in never_spawned)
+                    else ""
+                )
                 warnings.warn(
                     f"{len(never_spawned)} Mob(s) were never spawn()ed and will "
                     f"not appear in the video ({kinds}). Call .spawn() on them, "
                     "or build them with add_to_scene=False if they exist only "
-                    "as data.",
+                    f"as data.{copies}",
                     NeverSpawnedMobWarning,
                     stacklevel=_user_stacklevel(),
                 )
