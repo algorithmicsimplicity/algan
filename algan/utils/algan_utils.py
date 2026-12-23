@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import base64
 import cProfile
+import html
 import inspect
 import multiprocessing
 import os.path
@@ -24,6 +25,7 @@ import pstats
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import warnings
 from collections.abc import Iterable
@@ -224,12 +226,14 @@ class RenderResult:
 
     def _repr_html_(self) -> str | None:
         """HTML representation for rich rendering in Jupyter / Colab notebooks."""
+        # A file name may hold ``&``, and off Windows ``<`` and quotes too.
+        name = html.escape(self.output_path.name) if self.output_path else ""
         if (
             self.status == "deferred"
             or not self.output_path
             or not self.output_path.exists()
         ):
-            return f"<p>RenderResult: <code>{self.status}</code> (file: {self.output_path})</p>"
+            return f"<p>RenderResult: <code>{self.status}</code> (file: {html.escape(str(self.output_path))})</p>"
 
         ext = self.output_path.suffix.lower()
         if ext in (".mp4", ".webm", ".mov"):
@@ -248,12 +252,12 @@ class RenderResult:
                         f'<source src="data:{mime};base64,{b64}" type="{mime}">'
                         f"Your browser does not support the video tag."
                         f"</video>"
-                        f'<div style="font-size: 0.85em; color: #666; margin-top: 4px;">Rendered to <code>{self.output_path.name}</code> ({self.walltime_seconds:.2f}s)</div>'
+                        f'<div style="font-size: 0.85em; color: #666; margin-top: 4px;">Rendered to <code>{name}</code> ({self.walltime_seconds:.2f}s)</div>'
                         f"</div>"
                     )
             except Exception:
                 pass
-            return f"<p>RenderResult: <code>{self.status}</code> &mdash; <code>{self.output_path.name}</code> ({self.walltime_seconds:.2f}s)</p>"
+            return f"<p>RenderResult: <code>{self.status}</code> &mdash; <code>{name}</code> ({self.walltime_seconds:.2f}s)</p>"
 
         if ext in (".png", ".jpg", ".jpeg", ".webp"):
             mime = (
@@ -267,13 +271,13 @@ class RenderResult:
                     b64 = base64.b64encode(data).decode("ascii")
                     return (
                         f'<div style="max-width: 720px; margin: 8px 0;">'
-                        f'<img src="data:{mime};base64,{b64}" style="max-width: 100%; border-radius: 6px; box-shadow: 0 2px 8px rgba(0,0,0,0.15);" alt="{self.output_path.name}" />'
-                        f'<div style="font-size: 0.85em; color: #666; margin-top: 4px;">Frame saved to <code>{self.output_path.name}</code></div>'
+                        f'<img src="data:{mime};base64,{b64}" style="max-width: 100%; border-radius: 6px; box-shadow: 0 2px 8px rgba(0,0,0,0.15);" alt="{name}" />'
+                        f'<div style="font-size: 0.85em; color: #666; margin-top: 4px;">Frame saved to <code>{name}</code></div>'
                         f"</div>"
                     )
             except Exception:
                 pass
-            return f"<p>RenderResult: <code>{self.status}</code> &mdash; <code>{self.output_path.name}</code></p>"
+            return f"<p>RenderResult: <code>{self.status}</code> &mdash; <code>{name}</code></p>"
 
         return None
 
@@ -1310,14 +1314,15 @@ def concatenate_videos(
     clips = [_probe_clip(binary, path) for path in sorted_files]
     _check_clips_can_be_joined(clips, reencode)
 
-    # Create concat list file for ffmpeg
-    concat_file = dir_path / "ffmpeg_concat_list.txt"
+    # FFmpeg reads the clips to join from a list file. It gets a folder of its
+    # own: beside the clips, under a fixed name, two runs shared one list and a
+    # user's file of that name was overwritten and then deleted.
+    scratch = tempfile.TemporaryDirectory(prefix="algan_concat_")
+    concat_file = Path(scratch.name) / "clips.txt"
     padding = None
     try:
         with_audio = [clip for clip in clips if clip.audio_codec is not None]
         if with_audio and len(with_audio) < len(clips):
-            import tempfile
-
             # Beside the output, so the padded copies are on its filesystem
             # and are removed with the concat list whatever happens.
             padding = tempfile.TemporaryDirectory(
@@ -1400,9 +1405,7 @@ def concatenate_videos(
             return None
 
     finally:
-        # Clean up concat list file
-        if concat_file.exists():
-            concat_file.unlink()
+        scratch.cleanup()
         if padding is not None:
             padding.cleanup()
 

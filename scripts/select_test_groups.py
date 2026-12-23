@@ -90,6 +90,12 @@ ALWAYS_CI = (
     "tests/unit_tests/test_manim_adapter_conventions.py::test_every_adapted_class_has_a_derived_angle_table",
     "tests/unit_tests/test_manim_animation_audit.py::test_high_value_animation_api_is_exported",
     "tests/unit_tests/test_scene_pixel_lengths.py::test_every_public_scene_method_answers_on_the_class",
+    # What a warm daemon would otherwise hold on to after a run (index tables of
+    # every grid size, decoders of a mix that failed), and joining clips beside
+    # a user's own files.
+    "tests/unit_tests/test_surface_prep_identity.py::test_cached_grid_indices_are_bounded_and_the_oldest_go_first",
+    "tests/unit_tests/test_audio_mixing.py::test_a_writer_that_cannot_close_leaves_no_decoder_open",
+    "tests/unit_tests/test_audit_api_regressions.py::test_concat_leaves_a_users_file_and_its_own_scratch_out_of_the_folder",
     # Timeline regressions, recorded and materialized without a render:
     # removing an updater inside a block that rescales on exit, a block that
     # raises, the context tree and the segment caches after materializing,

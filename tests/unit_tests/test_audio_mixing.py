@@ -207,6 +207,44 @@ def test_mix_closes_each_decoder_once_past_it_and_files_open_none_early(
     assert _digest(first) == _digest(second)
 
 
+def test_a_writer_that_cannot_close_leaves_no_decoder_open(
+    tmp_path, tones, monkeypatch
+):
+    """The mix is interrupted, and closing its dead FFmpeg raises as well."""
+    from moviepy.audio.io.ffmpeg_audiowriter import FFMPEG_AudioWriter
+
+    close = FFMPEG_AudioWriter.close
+
+    def interrupted(self, frames):
+        raise KeyboardInterrupt
+
+    def failing_close(self):
+        close(self)
+        raise OSError("the encoder is gone")
+
+    monkeypatch.setattr(FFMPEG_AudioWriter, "write_frames", interrupted)
+    monkeypatch.setattr(FFMPEG_AudioWriter, "close", failing_close)
+    clips = [audio_utils._cached_audio_file_clip(path) for path in tones]
+    # Long enough to write before the end, with two members still to come.
+    composite = moviepy.CompositeAudioClip(
+        [clip.with_start(start) for clip, start in zip(clips, (0, 23, 40, 50))]
+    )
+    composite.duration = 60.0
+    try:
+        with pytest.raises(OSError, match="the encoder is gone"):
+            audio_utils.write_composite_audio(
+                composite,
+                str(tmp_path / "x.wav"),
+                fps=44100,
+                nbytes=4,
+                codec="pcm_s32le",
+            )
+        assert [clip._reader for clip in clips] == [None] * len(clips)
+    finally:
+        for clip in clips:
+            clip.close()
+
+
 def test_audio_from_a_file_opens_no_decoder_while_authoring(fresh_scene, tones):
     from algan import Audio, Scene
 

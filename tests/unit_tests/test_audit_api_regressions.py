@@ -185,6 +185,21 @@ def test_concat_real_ffmpeg_handles_quotes_and_preserves_explicit_order(tmp_path
     assert frames[-1, :, :, 2].mean() > 240
 
 
+def test_concat_leaves_a_users_file_and_its_own_scratch_out_of_the_folder(tmp_path):
+    """Its list of clips was a fixed name beside them, overwritten then deleted."""
+    _clip(tmp_path / "0_red.mp4", "red")
+    _clip(tmp_path / "1_blue.mp4", "blue")
+    notes = tmp_path / "ffmpeg_concat_list.txt"
+    notes.write_text("a list of my own")
+    before = set(tmp_path.iterdir())
+
+    output = concatenate_videos(tmp_path)
+
+    assert len(_frames(output)) == 4
+    assert notes.read_text() == "a list of my own"
+    assert set(tmp_path.iterdir()) == before | {output}
+
+
 @pytest.mark.skipif(os.name == "nt", reason="a backslash separates paths on Windows")
 def test_concat_keeps_backslashes_that_are_part_of_a_posix_name(tmp_path):
     folder = tmp_path / "back\\slash"

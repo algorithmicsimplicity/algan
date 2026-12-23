@@ -2234,11 +2234,11 @@ first two thirds:
     against fifteen minutes for the video gates. Build the references once with
     `--ref`; arms are selected by environment variable so switching between them
     never edits code or invalidates the kernel cache.
-  * `benchmarks/_aa_cell_check.py`, `benchmarks/_aa_wedge_check.py` -- standalone
-    validation of the area primitives against an f64 polygon clip, in the manner
-    of `_aa_clip_area_check.py`. Both caught real bugs that a render-level A/B
-    would only have shown as a worse number. VALIDATE A PRIMITIVE STANDALONE
-    BEFORE WIRING IT: skipping that step for `_two_halfplane_area` cost two
+  * `benchmarks/_aa_wedge_check.py`, and a cell check that was never committed --
+    standalone validation of the area primitives against an f64 polygon clip, in
+    the manner of `_aa_clip_area_check.py`. Both caught real bugs that a
+    render-level A/B would only have shown as a worse number. VALIDATE A
+    PRIMITIVE STANDALONE BEFORE WIRING IT: skipping that step for `_two_halfplane_area` cost two
     render cycles to rediscover what a fifteen-second harness said immediately.
 
 A NOTE ON THE GATES, because it cost real time here: `_analytic_aa_bez_check.py`
