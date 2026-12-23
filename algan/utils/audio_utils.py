@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
@@ -1002,10 +1003,14 @@ def write_composite_audio(composite, filename, fps, nbytes, codec, buffersize=20
         if pending:
             writer.write_frames(np.concatenate(pending))
     finally:
-        # Openers still queued or running are finished (not cancelled) so no
-        # decoder is left half-built behind a clip the caller will close.
-        pool.shutdown(wait=True, cancel_futures=True)
-        writer.close()
-        for key in [key for key in openers if key in closers]:
-            closers.pop(key)()
+        # Last in, first out, and each step runs whatever the ones before it
+        # raised: closing a writer whose FFmpeg has died can raise, which left
+        # every decoder still open running for the life of the process.
+        with contextlib.ExitStack() as cleanup:
+            for closer in closers.values():
+                cleanup.callback(closer)
+            cleanup.callback(writer.close)
+            # Openers still queued or running are finished (not cancelled) so no
+            # decoder is left half-built behind a clip the caller will close.
+            cleanup.callback(pool.shutdown, wait=True, cancel_futures=True)
     return True
