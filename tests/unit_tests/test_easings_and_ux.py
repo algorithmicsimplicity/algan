@@ -1,5 +1,6 @@
 """Unit tests for newly added easings, color parsing, exception hierarchy, CLI, and RenderResult reprs."""
 
+import html
 import tempfile
 from pathlib import Path
 
@@ -164,6 +165,20 @@ def test_render_result_repr():
         res_png = RenderResult(status="rendered", output_path=png_path)
         assert "<img src=" in res_png._repr_html_()
         assert res_png._repr_png_() == b"\x89PNG\r\n\x1a\nfake png data"
+
+
+@pytest.mark.parametrize("suffix", [".mp4", ".png"])
+@pytest.mark.parametrize("exists", [True, False])
+def test_render_result_repr_escapes_the_file_name(tmp_path, suffix, exists):
+    # Markup as far as every filesystem allows it, and in full where the file is
+    # only named: a deferred or missing one.
+    name = ("R&D 'cut' &lt;1&gt;" if exists else '"><img src=x>') + suffix
+    path = tmp_path / name
+    if exists:
+        path.write_bytes(b"data")
+    shown = RenderResult(status="rendered", output_path=path)._repr_html_()
+    assert html.escape(name) in shown
+    assert name not in shown
 
 
 # ---------------------------------------------------------------------------
