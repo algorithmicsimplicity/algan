@@ -1013,12 +1013,30 @@ def _evict_user_modules(protected):
     return names
 
 
+#: The longest first line a caller may send: ``verb nonce [request id]``, where
+#: the verb is at most 6 bytes, the nonce 32 and a request ID 128.
+_MAX_VERB_LINE_BYTES = 256
+
+
 class _TriggerHandler(socketserver.StreamRequestHandler):
+    #: Seconds a caller may leave this waiting for the rest of its handshake
+    #: (``StreamRequestHandler`` puts it on the connection). Any local process
+    #: can connect, and one that then said nothing held its thread and socket
+    #: for as long as it liked. A run that was accepted has no limit
+    #: (``_handle_run``): its connection stays open for the whole render.
+    timeout = 30.0
+
     def handle(self):
         try:
-            line = self.rfile.readline().decode(errors="replace").strip()
+            # Capped because it is read before any proof: an uncapped line let
+            # any local process make this daemon buffer as much as it sent.
+            line = self.rfile.readline(_MAX_VERB_LINE_BYTES + 1)
         except OSError:
             return
+        if len(line) > _MAX_VERB_LINE_BYTES:
+            _say("rejected a trigger whose first line is too long")
+            return
+        line = line.decode(errors="replace").strip()
         # ``verb nonce [request id]``. Every verb needs the token, since this
         # socket executes arbitrary paths and stops the process, and none of
         # them carries it: the caller sends a nonce, this daemon proves it
@@ -1171,6 +1189,10 @@ class _TriggerHandler(socketserver.StreamRequestHandler):
             _refuse(self.wfile, import_mismatch)
             return
 
+        # The caller holds the token, and from here the connection carries the
+        # run's output for as long as the run takes, however slowly the client
+        # reads it.
+        self.connection.settimeout(None)
         job = _RunJob(request, self.wfile)
         if (
             not isinstance(job.request_id, str)
@@ -1659,36 +1681,58 @@ def main(argv=None):
         code = 0
         renders_before = scene_module.renders_requested()
         try:
-            sys.argv = [path] + list(script_args)
-            with contextlib.suppress(OSError):
-                os.chdir(cwd)
-            with server.cancel_lock if server is not None else contextlib.nullcontext():
-                if job is not None and job.cancelled:
-                    raise KeyboardInterrupt
-                busy.set()
-            runpy.run_path(path, run_name="__main__")
-            scene_module.warn_if_nothing_rendered(path, renders_before)
-            _say(f"run #{run_count} finished in {time.perf_counter() - started:.1f} s")
-        except SystemExit as e:
-            code = scene_module.script_exit_status(e)
-            _say(
-                f"run #{run_count} exited (code {code}) after "
-                f"{time.perf_counter() - started:.1f} s"
-            )
+            try:
+                sys.argv = [path] + list(script_args)
+                with contextlib.suppress(OSError):
+                    os.chdir(cwd)
+                with (
+                    server.cancel_lock
+                    if server is not None
+                    else contextlib.nullcontext()
+                ):
+                    if job is not None and job.cancelled:
+                        raise KeyboardInterrupt
+                    busy.set()
+                runpy.run_path(path, run_name="__main__")
+                scene_module.warn_if_nothing_rendered(path, renders_before)
+                _say(
+                    f"run #{run_count} finished in "
+                    f"{time.perf_counter() - started:.1f} s"
+                )
+            except SystemExit as e:
+                code = scene_module.script_exit_status(e)
+                _say(
+                    f"run #{run_count} exited (code {code}) after "
+                    f"{time.perf_counter() - started:.1f} s"
+                )
+            except KeyboardInterrupt:
+                code = 130
+                clean["interrupted"] = True
+                _say(f"run #{run_count} interrupted; recovering compiler state")
+            except BaseException as exc:  # noqa: BLE001 -- must not kill the daemon
+                code = 1
+                _print_script_traceback(exc)
+                _say(
+                    f"run #{run_count} FAILED after "
+                    f"{time.perf_counter() - started:.1f} s -- fix the script "
+                    "and re-trigger"
+                )
+            finally:
+                set_busy(False)
         except KeyboardInterrupt:
+            # A client can cancel until ``set_busy(False)`` has the lock, so its
+            # interrupt can land after the script's own last line: in a handler
+            # above, or in ``set_busy`` itself. That is a cancelled run like any
+            # other. Let out of here it read as the daemon failing, which ended
+            # the daemon and gave the client an exit code of 1. No second one
+            # can follow: ``_handle_cancel`` interrupts a run at most once.
+            if server is None or not server.cancel_pending:
+                raise
             code = 130
             clean["interrupted"] = True
-            _say(f"run #{run_count} interrupted; recovering compiler state")
-        except BaseException as exc:  # noqa: BLE001 -- must not kill the daemon
-            code = 1
-            _print_script_traceback(exc)
-            _say(
-                f"run #{run_count} FAILED after "
-                f"{time.perf_counter() - started:.1f} s -- fix the script "
-                "and re-trigger"
-            )
-        finally:
+            _say(f"run #{run_count} was cancelled as it finished")
             set_busy(False)
+        finally:
             last["rendered"] = scene_module.renders_requested() > renders_before
             sys.argv = old_argv
             sys.path[:] = old_path

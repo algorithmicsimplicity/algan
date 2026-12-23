@@ -205,6 +205,74 @@ def test_a_protocol_4_client_is_told_to_restart_the_daemon(served):
         assert "restart the daemon" in _refusal(stream)
 
 
+def test_a_first_line_too_long_is_dropped(served):
+    """It is read before any proof, so its length cannot be the caller's choice."""
+    events, state = served
+    with socket.create_connection(("127.0.0.1", state._payload["port"]), 5) as sock:
+        # No newline: an uncapped read goes on buffering for as long as it comes.
+        sock.sendall(b"a" * (d._MAX_VERB_LINE_BYTES + 1))
+        assert sock.recv(256) == b""
+    assert events.empty()
+    assert _proved(state, "ping") == "pong"
+
+
+def test_the_longest_request_id_still_fits_the_first_line(served):
+    _, state = served
+    assert _proved(state, "cancel", "x" * 128) == "idle"
+
+
+@pytest.mark.parametrize("line", [b"", b"ping " + b"ab" * 16 + b"\n"])
+def test_a_caller_that_stops_mid_handshake_is_let_go(served, monkeypatch, line):
+    _, state = served
+    assert d._TriggerHandler.timeout is not None, "a silent caller is kept for ever"
+    monkeypatch.setattr(d._TriggerHandler, "timeout", 0.2)
+    with socket.create_connection(("127.0.0.1", state._payload["port"]), 5) as sock:
+        sock.sendall(line)
+        while sock.recv(256):  # the daemon's own half of the handshake
+            pass
+
+
+def test_an_accepted_run_outlasts_the_handshake_timeout(served, monkeypatch, tmp_path):
+    """A client reads its output as slowly as it likes, for as long as it renders."""
+    events, state = served
+    monkeypatch.setattr(d._TriggerHandler, "timeout", 0.2)
+    # What ``served`` says the daemon was built from.
+    monkeypatch.setattr(d._SourceDigest, "capture", lambda: d._SourceDigest({}))
+    script = tmp_path / "scene.py"
+    script.write_text("")
+    sock, stream, client_nonce, server_nonce = _handshake(
+        state._payload["port"], state.token
+    )
+    with sock:
+        request = {
+            "protocol": dc.PROTOCOL_VERSION,
+            "proof": dc.run_proof(state.token, "client", server_nonce, client_nonce),
+            "request_id": "run",
+            "script": str(script),
+            "env": state._payload["env"],
+            "env_full": dict(d._IMPORT_ENVIRON),
+        }
+        payload = json.dumps(request).encode()
+        stream.write(struct.pack("!I", len(payload)) + payload)
+        stream.flush()
+        assert dc.read_frame(stream)[0] == dc.FRAME_ACCEPT
+        _, job = events.get(timeout=5)
+        # More than the socket buffers hold, so the send waits for the reader.
+        output = b"x" * (32 << 20)
+
+        def run():
+            job.send(dc.FRAME_STDOUT, output)
+            job.finish(0)
+
+        runner = threading.Thread(target=run)
+        runner.start()
+        runner.join(1.0)
+        assert runner.is_alive(), "nothing waited, so this proves nothing"
+        assert dc.read_frame(stream) == (dc.FRAME_STDOUT, output)
+        assert dc.read_frame(stream)[0] == dc.FRAME_EXIT
+        runner.join(5)
+
+
 # --------------------------------------------------------------------------
 # The port
 # --------------------------------------------------------------------------

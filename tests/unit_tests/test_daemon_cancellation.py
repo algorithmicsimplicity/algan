@@ -327,3 +327,70 @@ def test_a_cancel_interrupts_a_blocking_wait_at_once(wait):
     finally:
         timer.cancel()
         signal.signal(signal.SIGINT, previous)
+
+
+#: Ends its script while a client's cancel holds the daemon's lock, which is the
+#: last moment a cancel is accepted. ``_handle_cancel``'s own steps, held until
+#: the daemon is waiting for that lock, so the order never depends on timing.
+_CANCELLED_AS_IT_ENDS = """
+import gc, sys, threading, time
+
+server = next(o for o in gc.get_objects() if type(o).__name__ == "_TriggerServer")
+interrupt = type(server).__init__.__globals__["_interrupt_main_thread"]
+main = threading.main_thread().ident
+held = threading.Event()
+
+def cancel():
+    with server.cancel_lock:
+        held.set()
+        while sys._current_frames()[main].f_code.co_name != "set_busy":
+            time.sleep(0.001)
+        server.cancel_pending = True
+        interrupt()
+
+threading.Thread(target=cancel, daemon=True).start()
+held.wait()
+"""
+
+
+def test_a_cancel_landing_as_the_script_ends_leaves_the_daemon_serving(
+    tmp_path, monkeypatch
+):
+    """It was taken for the daemon's own failure, which stopped the daemon."""
+    from algan import daemon_client as dc
+
+    scripts = {
+        "ended.py": _CANCELLED_AS_IT_ENDS,
+        "raised.py": _CANCELLED_AS_IT_ENDS + "raise ValueError('the script failed')",
+        "after.py": "print('served by the same daemon')",
+    }
+    for name, source in scripts.items():
+        (tmp_path / name).write_text(source, encoding="utf-8")
+    monkeypatch.setenv("ALGAN_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("ALGAN_STARTUP_WARMUP", "0")
+    log = tmp_path / "daemon.log"
+    with log.open("wb") as output:
+        process = subprocess.Popen(
+            [sys.executable, "-m", "algan.daemon", "--no-initial-render"],
+            stdin=subprocess.PIPE,
+            stdout=output,
+            stderr=subprocess.STDOUT,
+        )
+    try:
+        deadline = time.monotonic() + 120
+        while (state := dc.read_state()) is None or not dc.is_reachable(state):
+            assert process.poll() is None, log.read_text(errors="replace")
+            assert time.monotonic() < deadline, log.read_text(errors="replace")
+            time.sleep(0.05)
+        codes, out = [], io.BytesIO()
+        for name in scripts:
+            script = str(tmp_path / name)
+            codes.append(dc.run_remote(state, script, argv=[], out=out, err=out))
+        assert codes == [130, 130, 0], out.getvalue().decode(errors="replace")
+        assert b"served by the same daemon" in out.getvalue()
+        assert dc.send_verb(state, "quit", timeout=5) == "ok"
+        assert process.wait(30) == 0
+    finally:
+        process.kill()
+        process.wait()
+        process.stdin.close()
