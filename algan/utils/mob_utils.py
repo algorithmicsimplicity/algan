@@ -301,6 +301,7 @@ def batch_mobs(
                     ],
                     -2,
                 ),
+                based_on=list(mobs),
             )
 
         batch_sizes = [torch.tensor((_.location.shape[-2],)).view(-1) for _ in mobs]

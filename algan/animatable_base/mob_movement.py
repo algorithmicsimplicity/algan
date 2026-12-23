@@ -238,13 +238,26 @@ class MobMovementMixin:
                 "multiple-of-360-degree circular arc"
             )
 
-        return self._move_along_arc_displacement(
+        self._move_along_arc_displacement(
             chord,
             angle_degrees,
             normal,
             recursive=recursive,
             axial_offset=axial_offset,
         )
+        aim = self.__dict__.get("_aim")
+        if aim is None and self.__dict__.get("_writing_displacement", False):
+            # ``move`` along an arc: the displacement is what was asked for.
+            return self
+        work_out, reads = aim or (lambda _mob: target, ())
+
+        def arc_to_reach(mob):
+            offset = work_out(mob) - mob.location
+            along = dot_product(offset, normal) * normal
+            return {"chord": offset - along, "axial_offset": along}
+
+        self._note_aim("chord", chord, arc_to_reach, reads)
+        return self
 
     @animated_function(animated_args={"interpolation": 0.0}, unique_args=["recursive"])
     def _move_along_arc_displacement(
@@ -495,21 +508,28 @@ class MobMovementMixin:
         # Anything that is not a Mob (a tensor, tuple, list or ndarray) is a
         # point, cast the way ``move`` casts its displacement.
         target_is_mob = hasattr(target_mob, "get_boundary_point")
-        # Get the boundary point of the target_mob along the given direction
-        target_edge_point = (
-            target_mob.get_boundary_point(normalized_direction)
-            if target_is_mob
-            else cast_to_direction("target_mob", target_mob)
+        target_point = (
+            None if target_is_mob else cast_to_direction("target_mob", target_mob)
         )
-        # Get the boundary point of this mob in the opposite direction
-        my_edge_point = self.get_boundary_point(-normalized_direction)
 
-        # Calculate the required displacement to move 'my_edge_point' to 'target_edge_point'
-        # plus the buffer distance, and then apply it to the Mob's current location.
-        displacement_to_align_edges = (
-            target_edge_point + normalized_direction * buffer - my_edge_point
-        )
-        self.move(displacement_to_align_edges, **kwargs)
+        def displacement_to_align_edges(mob):
+            # Get the boundary point of the target_mob along the given direction
+            target_edge_point = (
+                target_mob.get_boundary_point(normalized_direction)
+                if target_is_mob
+                else target_point
+            )
+            # Get the boundary point of this mob in the opposite direction
+            my_edge_point = mob.get_boundary_point(-normalized_direction)
+
+            # Calculate the required displacement to move 'my_edge_point' to 'target_edge_point'
+            # plus the buffer distance, and then apply it to the Mob's current location.
+            return target_edge_point + normalized_direction * buffer - my_edge_point
+
+        with self._aiming(
+            lambda mob: mob.location + displacement_to_align_edges(mob), target_mob
+        ):
+            self.move(displacement_to_align_edges(self), **kwargs)
         if align_edge is not None:
             if target_is_mob:
                 self.align_with(target_mob, align_edge, anchor="boundary")
@@ -519,8 +539,15 @@ class MobMovementMixin:
                 edge = F.normalize(
                     cast_to_direction("align_edge", align_edge), p=2, dim=-1
                 )
-                offset = target_edge_point - self.get_boundary_point(edge)
-                self.move(dot_product(offset, edge) * edge)
+
+                def displacement_along_edge(mob):
+                    offset = target_point - mob.get_boundary_point(edge)
+                    return dot_product(offset, edge) * edge
+
+                with self._aiming(
+                    lambda mob: mob.location + displacement_along_edge(mob)
+                ):
+                    self.move(displacement_along_edge(self))
         return self
 
     def align_with(
@@ -583,22 +610,28 @@ class MobMovementMixin:
                 f"anchor must be 'center', 'edge' or 'boundary', got {anchor!r}"
             )
         direction = _side_direction("direction", direction)
-        source = self if from_mob is None else from_mob
         if buffer is None:
             buffer = SETTINGS.style.buffer if anchor == "edge" else 0.0
 
-        if anchor == "center":
-            target_point = mob.location
-            source_point = source.location
-        elif anchor == "boundary":
-            target_point = mob.get_boundary_point(direction)
-            source_point = source.get_boundary_point(direction)
-        else:
-            target_point = mob.get_boundary_point(direction)
-            source_point = source.get_boundary_point(-direction)
+        def displacement_to_align(moved):
+            source = moved if from_mob is None else from_mob
+            if anchor == "center":
+                target_point = mob.location
+                source_point = source.location
+            elif anchor == "boundary":
+                target_point = mob.get_boundary_point(direction)
+                source_point = source.get_boundary_point(direction)
+            else:
+                target_point = mob.get_boundary_point(direction)
+                source_point = source.get_boundary_point(-direction)
 
-        displacement = target_point + direction * buffer - source_point
-        return self.move(dot_product(displacement, direction) * direction)
+            displacement = target_point + direction * buffer - source_point
+            return dot_product(displacement, direction) * direction
+
+        with self._aiming(
+            lambda moved: moved.location + displacement_to_align(moved), mob, from_mob
+        ):
+            return self.move(displacement_to_align(self))
 
     def move_to_screen_position(
         self, x: float | torch.Tensor, y: float | torch.Tensor
@@ -702,25 +735,28 @@ class MobMovementMixin:
             cast_to_direction("direction", direction)
         )
         normalized_edge = F.normalize(direction, p=2, dim=-1)
-        # Get the boundary point of this Mob that is furthest towards the 'edge' direction
-        mob_boundary_point = self.get_boundary_point(normalized_edge)
-        # Project this point onto the screen border to find the target point on the border
-        edge_point_on_screen = self.scene.camera.project_point_onto_screen_border(
-            mob_boundary_point, normalized_edge
-        )
-        # Step back from the border along the edge direction. The inset used to
-        # be taken as ``normalize(boundary - border) * buffer``, which reads the
-        # direction off the Mob's current position instead of off the edge that
-        # was asked for. The border is cast *from* the boundary along the edge,
-        # so that difference is antiparallel to the edge whenever the Mob is
-        # inside the frame -- but it flips for a Mob already outside (leaving it
-        # ``buffer`` outside rather than bringing it in), and it degenerates to
-        # zero for a boundary resting exactly on the border, where float noise
-        # then chose the sign. A Manim ``Title`` lands exactly there.
-        target_location = edge_point_on_screen - normalized_edge * buffer
-        # Calculate the displacement needed and move the Mob
-        displacement = target_location - mob_boundary_point
-        self.move(displacement)
+
+        def displacement_to_edge(mob):
+            # Get the boundary point of this Mob that is furthest towards the 'edge' direction
+            mob_boundary_point = mob.get_boundary_point(normalized_edge)
+            # Project this point onto the screen border to find the target point on the border
+            edge_point_on_screen = mob.scene.camera.project_point_onto_screen_border(
+                mob_boundary_point, normalized_edge
+            )
+            # Step back from the border along the edge direction. The inset used to be
+            # taken as ``normalize(boundary - border) * buffer``, which reads the
+            # direction off the Mob's current position instead of off the edge that was
+            # asked for. The border is cast *from* the boundary along the edge, so that
+            # difference is antiparallel to the edge whenever the Mob is inside the
+            # frame -- but it flips for a Mob already outside (leaving it ``buffer``
+            # outside rather than bringing it in), and it degenerates to zero for a
+            # boundary resting exactly on the border, where float noise then chose the
+            # sign. A Manim ``Title`` lands exactly there.
+            target_location = edge_point_on_screen - normalized_edge * buffer
+            return target_location - mob_boundary_point
+
+        with self._aiming(lambda mob: mob.location + displacement_to_edge(mob)):
+            self.move(displacement_to_edge(self))
         return self
 
     def move_to_screen_corner(self, directions, buffer: float | None = None) -> Mob:
@@ -813,24 +849,28 @@ class MobMovementMixin:
         direction = self._screen_relative_direction(
             cast_to_direction("direction", direction)
         )
-        bbox = self.get_bounding_box()
 
-        points_on_screen_edge = self.scene.camera.project_point_onto_screen_border(
-            bbox, direction
-        )
+        def displacement_past_edge(mob):
+            bbox = mob.get_bounding_box()
 
-        disps = points_on_screen_edge - bbox
-        largest_disp = broadcast_gather(
-            disps,
-            -2,
-            disps.norm(p=2, dim=-1, keepdim=True).argmax(-2, keepdim=True),
-            keepdim=True,
-        )
+            points_on_screen_edge = mob.scene.camera.project_point_onto_screen_border(
+                bbox, direction
+            )
+
+            disps = points_on_screen_edge - bbox
+            largest_disp = broadcast_gather(
+                disps,
+                -2,
+                disps.norm(p=2, dim=-1, keepdim=True).argmax(-2, keepdim=True),
+                keepdim=True,
+            )
+            return largest_disp + buffer * F.normalize(direction, p=2, dim=-1)
 
         with Seq(
             animation_manager=self.animation_manager
         ):  # Ensure movement and despawn happen sequentially
-            self.move(largest_disp + buffer * F.normalize(direction, p=2, dim=-1))
+            with self._aiming(lambda mob: mob.location + displacement_past_edge(mob)):
+                self.move(displacement_past_edge(self))
             if despawn:
                 self.despawn(animate=False)
         return self

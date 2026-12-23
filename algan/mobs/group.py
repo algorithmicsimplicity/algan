@@ -174,6 +174,15 @@ class Group(Mob):
             **kwargs,
         )
 
+        unsettled = self.scene.timeline_manager.unsettled_removals
+        if unsettled is not None:
+            # The members may turn out to be elsewhere (updater_settlement).
+            unsettled.note_laid_out(
+                self,
+                self._midpoint_parts(initial_mobs),
+                ("location",),
+                lambda locations: midpoint([locations]),
+            )
         if self._link_children:
             self.add_children(initial_mobs)
         else:
@@ -193,6 +202,27 @@ class Group(Mob):
             )
         ):
             self.spawn(animate=False)
+
+    @staticmethod
+    def _center_member_at(mob, point, origin):
+        """Center ``mob`` at ``point``, which was laid out from where the Mob
+        ``origin`` is.
+        """
+
+        def center_on(member, center):
+            # loc + (disp_to_center) = l
+            return center + (member.location - member.get_center())
+
+        unsettled = mob.scene.timeline_manager.unsettled_removals
+        if unsettled is None:
+            mob.location = center_on(mob, point)
+            return
+        # ``origin`` may turn out to be elsewhere (updater_settlement).
+        offset = point - origin.location
+        with mob._aiming(
+            lambda member: center_on(member, origin.location + offset), origin
+        ):
+            mob.location = center_on(mob, point)
 
     def _follow_members_from_here(self):
         """Internal: keep this Group's pivot where its members are, from now on.
@@ -282,25 +312,23 @@ class Group(Mob):
     get_animated_attribute._intercepted_attributes = frozenset({"location"})
 
     @staticmethod
-    def _midpoint_for(mobs):
+    def _midpoint_parts(mobs):
+        """The Mobs of ``mobs``' subtrees whose locations make up their midpoint."""
+        return [
+            descendant
+            for mob in mobs
+            for descendant in mob.get_descendants()
+            # Internal helper mobs (e.g. a bezier circuit's grid) sit at
+            # off-geometry locations; boundary queries already skip them, and
+            # including them here corrupts the midpoint.
+            if not descendant.exclude_from_boundary
+        ]
+
+    @classmethod
+    def _midpoint_for(cls, mobs):
         if not mobs:
             return ORIGIN
-        locations = list(
-            traverse(
-                [
-                    [
-                        descendant.location
-                        for descendant in mob.get_descendants()
-                        # Internal helper mobs (e.g. a bezier circuit's
-                        # grid) sit at off-geometry locations;
-                        # boundary queries already skip them, and including
-                        # them here corrupts the midpoint.
-                        if not descendant.exclude_from_boundary
-                    ]
-                    for mob in mobs
-                ]
-            )
-        )
+        locations = [part.location for part in cls._midpoint_parts(mobs)]
         return midpoint(locations) if locations else ORIGIN
 
     def _get_bounding_box_recursive(self, lower_corner, upper_corner, axes=None):
@@ -707,8 +735,9 @@ class Group(Mob):
                     if start_at_first:
                         alignment = alignment - alignment_offsets[0]
                     location = location + alignment * align_to
-                # loc + (disp_to_center) = l
-                mob.location = location + (mob.location - mob.get_center())
+                self._center_member_at(
+                    mob, location, self.children[0] if start_at_first else self
+                )
                 start = start + direction * (mob_sizes[i] / 2 + buffer)
         return self
 
@@ -889,7 +918,9 @@ class Group(Mob):
                 y = i // num_cols
                 x_dist = sum(buf_dist1[:x]) + buf_dist1[x] * 0.5
                 y_dist = sum(buf_dist2[:y]) + buf_dist2[y] * 0.5
-                mob.location = (
-                    start + row_direction * x_dist + column_direction * y_dist
-                ) + (mob.location - mob.get_center())
+                self._center_member_at(
+                    mob,
+                    start + row_direction * x_dist + column_direction * y_dist,
+                    self,
+                )
         return self

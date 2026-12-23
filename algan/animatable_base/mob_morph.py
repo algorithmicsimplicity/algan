@@ -552,22 +552,39 @@ class MobMorphMixin:
         )
 
     @staticmethod
-    def _collapse_hierarchy_at(mob, point):
-        """Collapse fresh placeholder geometry without fading its material."""
+    def _collapse_hierarchy_at(mob, point, based_on=None):
+        """Collapse fresh placeholder geometry without fading its material.
+
+        ``based_on`` is the Mob ``point`` was read from, if that is the one
+        becoming something else.
+        """
         for descendant in mob.get_descendants():
             if not hasattr(descendant, "location"):
                 continue
             location = descendant.location
             collapsed = point.to(location).expand_as(location).clone()
-            descendant._setattr_and_rebatch_without_record("location", collapsed)
+            descendant._setattr_and_rebatch_without_record(
+                "location", collapsed, based_on=based_on
+            )
         return mob
+
+    @staticmethod
+    def _note_laid_out(mob, source, attrs=None):
+        """Tell the timeline that a fresh ``mob`` starts from where ``source`` is.
+
+        Only while an updater removed in a block that is still open may yet turn
+        out to have left ``source`` somewhere else.
+        """
+        unsettled = source.scene.timeline_manager.unsettled_removals
+        if unsettled is not None:
+            unsettled.note_laid_out(mob, source, attrs)
 
     @staticmethod
     def _zero_hierarchy_opacity(mob):
         for descendant in mob.get_descendants():
             if hasattr(descendant, "opacity"):
                 descendant._setattr_and_rebatch_without_record(
-                    "opacity", torch.zeros_like(descendant.opacity)
+                    "opacity", torch.zeros_like(descendant.opacity), based_on=None
                 )
         return mob
 
@@ -588,14 +605,17 @@ class MobMorphMixin:
     def _collapsed_child_placeholder(self, counterpart):
         placeholder = counterpart.clone(add_to_scene=False, spawn=False)
         own_parts = self.get_non_component_children()
-        center = self.get_center() if not own_parts else counterpart.get_center()
+        based_on = counterpart if own_parts else self
+        center = based_on.get_center()
         for mob in placeholder.get_descendants():
             location = mob.location
             collapsed = center.to(location).expand_as(location).clone()
-            mob._setattr_and_rebatch_without_record("location", collapsed)
+            mob._setattr_and_rebatch_without_record(
+                "location", collapsed, based_on=based_on
+            )
             if hasattr(mob, "opacity"):
                 mob._setattr_and_rebatch_without_record(
-                    "opacity", torch.zeros_like(mob.opacity)
+                    "opacity", torch.zeros_like(mob.opacity), based_on=None
                 )
         return placeholder
 
@@ -1968,6 +1988,7 @@ class MobMorphMixin:
         replacement = target.clone(add_to_scene=False, spawn=False)
         with Off(animation_manager=am):
             piecewise = self._prepare_piecewise_dissolve(source, replacement, target)
+            self._note_laid_out(replacement, source, attrs=("location", "basis"))
             self._register_hierarchy_for_render(replacement)
             if not replacement_allowed:
                 self._link_dissolve_identity(source, replacement, spliced=False)
@@ -2030,6 +2051,7 @@ class MobMorphMixin:
         target_conversion = get_morph_conversion(target._morph_family)
         source_soup = convert_to_pn_soup(source, add_to_scene=False)
         target_soup = convert_to_pn_soup(target, add_to_scene=False)
+        self._note_laid_out(source_soup, source)
         # The two soups are diced as one primitive, so they have to agree on
         # the bound: the finer of the two, which cannot over-relax either.
         pixel_tolerance = min(
@@ -2488,7 +2510,7 @@ class MobMorphMixin:
                         target_primitive,
                         source.get_center(),
                     )
-                    self._collapse_hierarchy_at(surrogate, anchor)
+                    self._collapse_hierarchy_at(surrogate, anchor, based_on=source)
                     # A COLLAPSED SEED IS A POINT, AND A POINT AT FULL OPACITY
                     # IS A BRIGHT SPECK THAT CAME FROM NOWHERE. The seed carries
                     # the target's color and material, so at zero size it

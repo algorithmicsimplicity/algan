@@ -57,7 +57,9 @@ Two important things to notice here:
   your animations, and updaters are applied on top of the result at every frame.
 * Removing an updater does not undo it: the Mob keeps whatever state the last frame
   left it in, which is why the triangle above holds whatever angle it had reached
-  rather than snapping back upright.
+  rather than snapping back upright. This holds inside a block that is stretched to
+  fit, such as ``Seq(runtime=6)`` or ``Speech(...)``, too: the state is the one the
+  updater reaches in the video, not the one it had when the line ran.
 
 .. important::
 

@@ -337,6 +337,32 @@ def _recording_checkpoint(am):
     )
 
 
+def _settle_updater_removals(am, context, rescaled):
+    """Correct the updaters removed inside ``context``, which has just exited, if
+    it ``rescaled`` what is inside it: each was evaluated at the time its removal
+    had before that. Forgets them once no block is left to rescale them.
+    """
+    timeline = getattr(getattr(am, "scene", None), "timeline_manager", None)
+    unsettled = getattr(timeline, "unsettled_removals", None)
+    if unsettled is None:
+        return
+    checkpoint = getattr(context, "_recording_checkpoint", None)
+    if rescaled and checkpoint is not None:
+        # Where the log stood when the block was entered.
+        count = checkpoint[0][-1]
+        if len(unsettled.log) > count:
+            with Off(
+                record_attr_modifications=False,
+                record_funcs=False,
+                priority_level=float("inf"),
+                animation_manager=am,
+            ) as correction:
+                unsettled.settle(count)
+            correction._unlink_from_parent()
+    if am.context.prev_context is None:
+        timeline.unsettled_removals = None
+
+
 def _roll_back_recording(am, checkpoint):
     """Drop what was recorded since ``checkpoint`` (:func:`_recording_checkpoint`),
     for a block whose body raised. Warns, and keeps the recording, when the
@@ -974,6 +1000,7 @@ class AnimationContext:
             def rescale(x, b=self.timespan.original_start, s=1):
                 return (x - b) * s + b
 
+            rescaled = False
             if self.equalize_runtimes:
                 runtimes = [
                     child.timespan.end - child.timespan.start
@@ -987,6 +1014,7 @@ class AnimationContext:
                     # runtime and must not cause a division by zero.
                     start = child.timespan.start
                     scale = max_runtime / runtime if runtime > 0 else 1.0
+                    rescaled = rescaled or scale != 1 or shift != 0
                     for descendant in child.get_descendants(include_self=True):
                         span = descendant.timespan
                         span.start = (span.start - start) * scale + start + shift
@@ -1011,6 +1039,11 @@ class AnimationContext:
                     1e-6,
                 )
                 scale = self.runtime / my_runtime
+                # An Off block, and any other that took no time, moves nothing.
+                rescaled = rescaled or (
+                    scale != 1
+                    and self.timespan.original_end > self.timespan.original_start
+                )
 
                 for child in self.get_descendants(include_self=False):
                     child.timespan.start = rescale(child.timespan.start, s=scale)
@@ -1040,6 +1073,8 @@ class AnimationContext:
                     )
                 else:
                     am.context.timespan.current_time = self.timespan.current_time
+
+            _settle_updater_removals(am, self, rescaled)
 
             if self.spawn_at_end and not am.context.spawn_at_end:
                 with Sync(animation_manager=am):

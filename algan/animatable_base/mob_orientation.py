@@ -461,17 +461,29 @@ class MobOrientationMixin:
                 "look() needs a non-zero direction to face, such as RIGHT or "
                 f"UP + OUT; got {direction.tolist()!r}"
             )
-        # Get the rotation parameters (angle and axis) needed to align the current local axis
-        # with the target direction.
-        rotation_angle_degrees, rotation_axis = get_rotation_between_3d_vectors(
-            unsquish(self.normalized_basis, -1, 3)[
-                ..., self._resolve_axis(with_axis), :
-            ],  # Current orientation of specified axis
-            F.normalize(direction, p=2, dim=-1),  # Normalized target direction
-            dim=-1,
-        )
+        return self._turn_to_face(lambda _mob: direction, with_axis)
+
+    def _turn_to_face(self, get_direction, with_axis):
+        """Rotate the axis ``with_axis`` names onto ``get_direction(mob)``."""
+
+        def rotation(mob):
+            # Get the rotation parameters (angle and axis) needed to align the current local axis
+            # with the target direction.
+            angle, axis = get_rotation_between_3d_vectors(
+                unsquish(mob.normalized_basis, -1, 3)[
+                    ..., mob._resolve_axis(with_axis), :
+                ],  # Current orientation of specified axis
+                # Normalized target direction
+                F.normalize(get_direction(mob), p=2, dim=-1),
+                dim=-1,
+            )
+            return {"angle": angle, "axis": axis}
+
         # Apply the rotation
-        return self.rotate(rotation_angle_degrees, rotation_axis)
+        arguments = rotation(self)
+        self.rotate(**arguments)
+        self._note_aim("axis", arguments["axis"], rotation)
+        return self
 
     def look_at(self, point: torch.Tensor, with_axis: str = "forward") -> Mob:
         """Turn the Mob to face a point in space.
@@ -509,10 +521,11 @@ class MobOrientationMixin:
             is the Mob's own location.
         """
         # Calculate the direction vector from the Mob's current location to the target point
-        direction_to_look = cast_to_direction("point", point) - self.location
+        point = cast_to_direction("point", point)
+        direction_to_look = point - self.location
         if bool((direction_to_look == 0).all(-1).any()):
             raise AlganConfigurationError(
                 f"look_at() cannot face {self._describe()} at its own location: "
                 "the point to face must be somewhere else"
             )
-        return self.look(direction_to_look, with_axis=with_axis)
+        return self._turn_to_face(lambda mob: point - mob.location, with_axis)
