@@ -6,7 +6,10 @@ import pytest
 import torch
 
 from algan import (
+    DOWN,
     RED,
+    UP,
+    Brace,
     DecimalNumber,
     Off,
     Scene,
@@ -15,6 +18,7 @@ from algan import (
     animated_function,
     easings,
 )
+from algan.errors import UnsupportedFeatureError
 from algan.mobs.bezier_circuit import BezierCircuitCubic
 from algan.utils.tensor_utils import cast_to_tensor
 
@@ -699,3 +703,66 @@ def test_a_value_beyond_float32_range_says_so_rather_than_infinite(kwargs):
         display = DecimalNumber(1, **kwargs)
         with pytest.raises(AlganConfigurationError, match="32-bit float"):
             display.value = -1e300
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [{"decimal_places": 1}, {"significant_figures": 3}],
+    ids=["decimal_places", "significant_figures"],
+)
+def test_an_updater_can_redraw_a_number_by_becoming_a_new_one(kwargs):
+    """REGRESSION. The number was morphed slot by slot into one with other slots,
+    and the render stopped at an IndexError.
+    """
+    with Scene() as scene:
+        with Off():
+            room = {} if "significant_figures" in kwargs else {"integer_places": 3}
+            display = DecimalNumber(0.0, **kwargs, **room).spawn()
+        wanted = {
+            digits: _units(DecimalNumber(float(digits), **kwargs).scale(2).move(UP))
+            for digits in ("5.0", "13.0")
+        }
+        start = float(scene.animation_manager.context.timespan.current_time)
+        display.add_updater(
+            lambda mob, t: mob.become(
+                DecimalNumber(float(t.reshape(-1)[0]) * 8 + 1, color=RED, **kwargs)
+                .scale(2)
+                .move(UP)
+            )
+        )
+        Scene.wait(2)
+        for elapsed, digits in ((0.5, "5.0"), (1.5, "13.0")):
+            scene.timeline_manager.set_state_to_times(torch.tensor([start + elapsed]))
+            # Three significant figures of 5 are "5.00".
+            assert _displayed_value(display).startswith(digits)
+            assert _units(display) == pytest.approx(wanted[digits], abs=0.02)
+            fill = display._drawn_color().reshape(-1)[:3]
+            torch.testing.assert_close(fill, RED.reshape(-1)[:3].to(fill))
+
+
+def _units(display):
+    """Where the digit left of the decimal point stands, and how tall it is."""
+    if display.significant_figures is not None:
+        return [float(x) for x in display.location.reshape(-1)]
+    digit = display.digit_mobs[display.integer_places - 1].character_mobs[0]
+    return [float(x) for x in digit.location.reshape(-1)] + [float(digit.get_height())]
+
+
+def test_a_number_kept_in_place_only_becomes_a_number_of_its_format():
+    with Scene():
+        display = DecimalNumber(1.0).spawn(animate=False)
+        for other in (DecimalNumber(1.0, decimal_places=1), Square()):
+            with pytest.raises(UnsupportedFeatureError, match="same decimal_places"):
+                display.become(other, detach_history=False)
+        assert display.become(DecimalNumber(7.0), detach_history=False) is display
+        assert float(display.value) == 7
+
+
+def test_what_became_a_number_can_become_something_else():
+    """REGRESSION. The slots of a number a Manim Mob became are that Mob, whose
+    ``[]`` means a Manim part and not a glyph.
+    """
+    with Scene(), Off():
+        number = Brace(Square(), DOWN).spawn().become(DecimalNumber(12.0))
+        result = number.become(Square())
+        assert result.is_spawned()

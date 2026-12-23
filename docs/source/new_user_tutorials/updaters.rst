@@ -111,6 +111,39 @@ and the updater is applied on top of that result.
     ``ValueError: only one element tensors can be converted to Python scalars``, a
     long way away from the line you actually wrote.
 
+Updaters and morphs
+===================
+
+:meth:`~algan.animatable_base.mob_morph.MobMorphMixin.become` usually returns a new
+Mob that takes the old one's place, and updaters stay with the old one. A label that
+follows a dot therefore needs its updater again when it turns into another label:
+
+.. algan:: UpdatersMorphingLabel
+
+    from algan import *
+
+    dot = Dot(LEFT * 2, color=YELLOW).spawn(animate=False)
+
+    def follow(label, t):
+        label.move_next_to(dot, UP)
+
+    label = Text("start").move_next_to(dot, UP).spawn(animate=False)
+    updater = label.add_updater(follow)
+    dot.move(RIGHT * 2)
+
+    label.remove_updater(updater)
+    label = label.become(Text("finish").move_next_to(dot, UP))
+    label.add_updater(follow)
+    dot.move(RIGHT * 2)
+    Scene.save_video()
+
+Leaving out ``remove_updater`` does the same with a warning: the updater stops at the
+``become``, and the label starts to change from where it is on screen.
+
+The other way round needs nothing special. If it is the *dot* that morphs, assign the
+result back to the variable the updater reads (``dot = dot.become(...)``) and the label
+follows the old dot before the morph and the new one after it.
+
 Automatic motion trails
 =======================
 

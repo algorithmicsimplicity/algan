@@ -16,6 +16,7 @@ are useful on their own as ``easing`` arguments.
 from __future__ import annotations
 
 import math
+import warnings
 
 import torch
 import torch.nn.functional as F
@@ -31,7 +32,11 @@ from algan.animations.movement import Homotopy
 from algan.constants import easings
 from algan.constants.color import GRAY, YELLOW, to_color
 from algan.constants.spatial import OUTWARD, UP
-from algan.errors import AlganConfigurationError
+from algan.errors import (
+    AlganConfigurationError,
+    UnsupportedFeatureWarning,
+    _user_stacklevel,
+)
 from algan.geometry.geometry import get_rotation_around_axis
 from algan.utils.api_renames import (
     _renamed_keywords,
@@ -293,8 +298,9 @@ def Blink(
     Animation
     ---------
     Recorded as an animation whose runtime comes from these parameters; an
-    enclosing context's ``runtime`` rescales it like any other animation. Opacity is driven through the Mob's color, so parts with
-    their own colors keep them.
+    enclosing context's ``runtime`` rescales it like any other animation. Each
+    part of the Mob goes to ``opacity`` 0 and back to its own, so translucent
+    parts come back as they were.
 
     Parameters
     ----------
@@ -307,25 +313,39 @@ def Blink(
     blinks
         How many on/off cycles to perform. Defaults to ``1``.
     hide_at_end
-        Whether to leave the Mob hidden when the blinking stops. Defaults to False,
-        which shows it again and holds it for a further ``time_on`` seconds.
+        Whether to leave the Mob hidden when the blinking stops, at ``opacity``
+        0. Defaults to False, which shows it again and holds it for a further
+        ``time_on`` seconds.
 
     Returns
     -------
     :class:`~.Mob`
         The Mob that was passed in.
     """
-    with Seq(animation_manager=animation_manager_for(mob)):
+    animation_manager = animation_manager_for(mob)
+    parts = [(part, part.opacity.clone()) for part in mob.get_descendants()]
+    if not any(bool((opacity > 0).any()) for _, opacity in parts):
+        # Hidden already, by an earlier Blink that ended so: show what it hid.
+        parts = [
+            (part, part.__dict__.get("_opacity_before_blink", 1.0)) for part, _ in parts
+        ]
+
+    def show(visible):
+        with Off(animation_manager=animation_manager):
+            for part, opacity in parts:
+                part.set_non_recursive(opacity=opacity if visible else 0.0)
+
+    with Seq(animation_manager=animation_manager):
         for _ in range(blinks):
-            with Off(animation_manager=animation_manager_for(mob)):
-                mob.set_opacity_via_color(1.0)
+            show(True)
             mob.wait(time_on)
-            with Off(animation_manager=animation_manager_for(mob)):
-                mob.set_opacity_via_color(0.0)
+            show(False)
             mob.wait(time_off)
-        if not hide_at_end:
-            with Off(animation_manager=animation_manager_for(mob)):
-                mob.set_opacity_via_color(1.0)
+        if hide_at_end:
+            for part, opacity in parts:
+                object.__setattr__(part, "_opacity_before_blink", opacity)
+        else:
+            show(True)
             mob.wait(time_on)
     return mob
 
@@ -504,6 +524,21 @@ def _show_passing_flash_on_bezier(
                 mob.set_non_recursive(opacity=source_opacity)
 
 
+def _curves_to_flash(mob, animation):
+    """The curves in ``mob``, warning when there are none for ``animation``."""
+    from algan.mobs.bezier_circuit import BezierCircuitCubic
+
+    curves = [d for d in mob.get_descendants() if isinstance(d, BezierCircuitCubic)]
+    if not curves:
+        warnings.warn(
+            f"{animation} runs along the curves of a Mob, and {type(mob).__name__} "
+            "has none, so nothing flashes and it takes no time.",
+            UnsupportedFeatureWarning,
+            stacklevel=_user_stacklevel(),
+        )
+    return curves
+
+
 @_renamed_keywords(mobject="mob")
 def ShowPassingFlash(mob, time_width: float = 0.1, runtime: float = 1.0):
     """Run a bright segment along a curve, like a spark following a wire.
@@ -535,6 +570,12 @@ def ShowPassingFlash(mob, time_width: float = 0.1, runtime: float = 1.0):
     -------
     :class:`~.Mob`
         The Mob that was passed in.
+
+    Warns
+    -----
+    :class:`.UnsupportedFeatureWarning`
+        If the Mob contains no curves, as a :class:`~.Sphere` or a
+        :class:`~.Cube` does not: nothing flashes and no time passes.
     """
     from algan.mobs.bezier_circuit import BezierCircuitCubic
 
@@ -550,9 +591,7 @@ def ShowPassingFlash(mob, time_width: float = 0.1, runtime: float = 1.0):
             stroke_width=None if stroked else _visible_stroke_width(mob),
         )
     else:
-        beziers = [
-            d for d in mob.get_descendants() if isinstance(d, BezierCircuitCubic)
-        ]
+        beziers = _curves_to_flash(mob, "ShowPassingFlash")
         with Sync(runtime=runtime, animation_manager=animation_manager_for(mob)):
             for b in beziers:
                 ShowPassingFlash(b, time_width=time_width, runtime=runtime)
@@ -592,14 +631,18 @@ def ShowPassingFlashWithThinningStrokeWidth(
     -------
     :class:`~.Mob`
         The Mob that was passed in.
+
+    Warns
+    -----
+    :class:`.UnsupportedFeatureWarning`
+        If the Mob contains no curves, as a :class:`~.Sphere` or a
+        :class:`~.Cube` does not: nothing flashes and no time passes.
     """
     from algan.mobs.bezier_circuit import BezierCircuitCubic
 
     if not isinstance(vmobject, BezierCircuitCubic):
         # Every curve of a composite tapers at once, as ShowPassingFlash does.
-        beziers = [
-            d for d in vmobject.get_descendants() if isinstance(d, BezierCircuitCubic)
-        ]
+        beziers = _curves_to_flash(vmobject, "ShowPassingFlashWithThinningStrokeWidth")
         with Sync(runtime=runtime, animation_manager=animation_manager_for(vmobject)):
             for bezier in beziers:
                 ShowPassingFlashWithThinningStrokeWidth(

@@ -32,7 +32,7 @@ from algan.constants.color import BLACK, Color
 from algan.mobs.bezier_circuit import BezierCircuitCubic
 from algan.mobs.group import Group
 from algan.mobs.image_mob import ImageMob
-from algan.mobs.stroke_style import _warn_background_stroke
+from algan.mobs.stroke_style import _imported_stroke_style, _warn_background_stroke
 from algan.settings import SETTINGS
 from algan.utils.lazy_import import LazyModule
 from algan.utils.mob_utils import batch_mobs
@@ -185,7 +185,12 @@ class ManimMob(BezierCircuitCubic):
         # No coordinate conversion: Manim's OUT and Algan's OUTWARD are both
         # +z, so imported points keep the numbers they were built with.
         empty = False
-        points = _finite_curves(manim_mob.points)
+        points = manim_mob.points
+        if len(points) > 4:
+            # ``start_new_path`` leaves the point the next curve starts at loose
+            # at the end until that curve is added.
+            points = points[: len(points) // 4 * 4]
+        points = _finite_curves(points)
         if len(points) == 0:
             center = manim_mob.get_center() if len(manim_mob.points) == 0 else None
             if center is None or not np.isfinite(center).all():
@@ -233,8 +238,9 @@ class ManimMob(BezierCircuitCubic):
         # An explicit keyword wins, so ``ManimMob(m, z_index=...)`` can override
         # what the source object carries.
         kwargs.setdefault("z_index", float(getattr(manim_mob, "z_index", 0.0) or 0.0))
-        kwargs.setdefault("cap_style", getattr(manim_mob, "cap_style", None))
-        kwargs.setdefault("joint_type", getattr(manim_mob, "joint_type", None))
+        cap_style, joint_type = _imported_stroke_style(manim_mob)
+        kwargs.setdefault("cap_style", cap_style)
+        kwargs.setdefault("joint_type", joint_type)
         kwargs.setdefault("miter_limit", getattr(manim_mob, "miter_limit", 4))
         _warn_background_stroke(
             getattr(manim_mob, "background_stroke_width", 0),
@@ -269,6 +275,7 @@ class ManimMob(BezierCircuitCubic):
         self.singleton_batch_indexing = True
         self._converted_from = _conversion_signature(manim_mob)
         self._parts_group = None
+        self._parts_holder = None
         if len(children) > 0:
             grouped = (
                 batch_mobs(children, add_to_scene=_add_to_scene)
@@ -280,6 +287,9 @@ class ManimMob(BezierCircuitCubic):
                 )
             )
             self.add_children(grouped)
+            # The child the parts hang in, or the pack that draws them: any
+            # other child is one the user attached (_attached_children).
+            self._parts_holder = grouped
             if not batch:
                 self._parts_group = grouped
         self.submobjects = children
@@ -301,4 +311,77 @@ class ManimMob(BezierCircuitCubic):
         is the replacement: it now draws in that place.
         """
         group = getattr(self, "_parts_group", None)
-        return self.submobjects if group is None else list(group.children)
+        if group is None:
+            return self.submobjects
+        return [
+            part
+            for part in group.children
+            if not part.__dict__.get("_is_morph_padding")
+        ]
+
+    def _attached_children(self):
+        """The children the user attached to this Mob: Manim knows none of them."""
+        holder = getattr(self, "_parts_holder", None)
+        children = self.get_non_component_children()
+        if holder is not None and not any(child is holder for child in children):
+            # A pack of conversions, whose holder is the first member's own.
+            return []
+        return [
+            child
+            for child in children
+            if child is not holder and not child.__dict__.get("_is_morph_padding")
+        ]
+
+    def _stand_for_morph_target(self, target, counterparts):
+        """Stand for the target's Manim object, now that this Mob draws it.
+
+        The object is what a compatibility Mob answers Manim's questions from
+        and rebuilds itself from at the next Manim edit. Left with its own, axes
+        that had become axes over another range plotted in the old one, a formula
+        that had become a longer one had no more parts than before, and scaling
+        it dropped the letters it had gained.
+
+        Every node of the hierarchy passes through here, each with the node of
+        the target it became, and the target is a copy of its own: together they
+        hold one consistent Manim hierarchy again.
+        """
+        super()._stand_for_morph_target(target, counterparts)
+        if isinstance(target, ManimMob):
+            node = target.manim_mobject
+            holder = counterparts.get(id(target._parts_holder))
+            group = counterparts.get(id(target._parts_group))
+            packed = target._parts_packed
+            keys = getattr(target, "_matching_tex_keys", None)
+        else:
+            from algan.mobs.manim_compat import _algan_bezier_to_manim
+
+            if not isinstance(target, BezierCircuitCubic):
+                return
+            node = _algan_bezier_to_manim(target)
+            holder = group = keys = None
+            packed = False
+        if target.__dict__.get("_parts_holder") is not None and holder is None:
+            return
+        self.manim_mobject = node
+        self._converted_from = _conversion_signature(node)
+        self._parts_holder, self._parts_group = holder, group
+        self._parts_packed = packed
+        if group is None:
+            # Packed, these are the scaffolding the pack was laid out from.
+            self.submobjects = target.submobjects if packed else []
+        else:
+            self.submobjects = self._drawn_parts()
+        if keys is None:
+            self.__dict__.pop("_matching_tex_keys", None)
+            self.__dict__.pop("_matching_tex_batch", None)
+        else:
+            self._matching_tex_keys = keys
+            self._matching_tex_batch = holder if packed else None
+        # A morph gives both sides the larger number of curves. The node takes
+        # the ones drawn, so that it has as many to be synchronized with.
+        if (
+            len(node.points) >= node.n_points_per_cubic_curve
+            and self.location.shape[-2] == 1
+        ):
+            points = self.control_points.location.detach().reshape(-1, 3)
+            node.points = points.cpu().numpy().copy()

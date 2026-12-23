@@ -484,6 +484,7 @@ _INTERNAL_EXPORT_NAMES = frozenset(
         "check_codec_is_available",
         "resolve_encode_binary",
         "select_video_encoder",
+        "bt709_output",
         "override_moviepy_ffmpeg_binary",
         # Surface topology and tessellation plumbing.
         "wrap_pad_texture",

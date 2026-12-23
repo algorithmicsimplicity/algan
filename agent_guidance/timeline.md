@@ -69,6 +69,19 @@ then restores every dictionary in `finally`. This supports bound methods,
 closures and child navigation without copying or rewriting user functions.
 Never run updater replay while those temporary views are installed.
 
+An updater holds Mobs the same ways, so `_replay_updater` installs the views
+(`_presenting_history`) around each call, for the clones its frames' signature
+names; its caller and arguments come from `invocation_for_signature` as before.
+`become` adds one more kind of history: the Mob it returns is registered as the
+successor of the one it replaced (`register_updater_successor`), so in the frames
+before the morph a rebound variable (`dot = dot.become(...)`) or a Group slot
+reads the predecessor. The two can differ in class and parts, so the class is
+swapped with the attributes and the descendant lists that contain the Mob are
+dropped on the way in and out. An updater *on* the replaced Mob does not move to
+the replacement: `MobMorphMixin._leave_updaters_behind` removes it, which records
+the state it left for the morph to start from, and warns.
+`test_updaters_across_morphs.py` guards all of this.
+
 Overlapping edits to the same timeline rows are replayed in execution order using resolved replay windows. Do not simplify this to ordinary independent interpolation without preserving same-row overlap behavior.
 
 ### Attribute storage and materialization
@@ -139,7 +152,7 @@ frame; only an updater that first reads a tracker during a render is batched
 recorded functions stay batched. `test_manim_compat_updaters.py` guards it.
 
 An updater that builds a Mob while a batch is replayed is switched too
-(`add_mob_attr` -> `_replay_updater_building_mobs_one_frame_at_a_time`): a
+(`add_mob_attr` -> `replay_running_call_one_frame_at_a_time`): a
 replay-born Mob has no frame axis, so built from per-frame values it held the
 batch's last frame everywhere, and `become` into it failed. The flag is not set
 at authoring, where compat edits and `put_start_and_end_on` build temporaries
@@ -147,7 +160,14 @@ their replay paths do not. If the batched call has written nothing yet
 (`AttributeTimeline.write_count` unchanged since `_replay_updater` began it),
 `_ReplayUpdaterOneFrameAtATime` abandons it and the loop reruns that group per
 frame; after a write it finishes batched, since rerunning would apply a
-relative write (`move`, `rotate`) twice. `test_updater_mob_creation.py` guards
+relative write (`move`, `rotate`) twice. Handing Manim a position or a number
+switches it as well (`_one_frame_for_manim` in `manim_compat.py`), since Manim's
+geometry has no frame axis: `Arrow(a.location, b.location)` built from a batch
+failed in NumPy. There the flag *is* set at authoring (`_note_values_for_manim`),
+for the calls that also reach Manim during a replay. A Mob that existed before
+the render cannot gain parts or change kind in one (`refuse_new_parts` raises,
+`_record_dissolve` warns): the batch's list of what to draw is made before its
+updaters run. It can lose them. `test_updater_mob_creation.py` guards
 both, and `become` defaults to `detach_history=False` inside an updater
 (`is_running_updater()`), where a spliced-in replacement would be undriven.
 
@@ -166,7 +186,21 @@ contract.
 
 ### Structural batch rewrites
 
-Structural batch rewrites (e.g. `become`'s batch expansion) go through `_setattr_and_rebatch_without_record`, which re-allocates a mob's rows. Recorded history stays with the old rows, so this is only valid on mobs with fresh history (`detach_history` provides that).
+Structural batch rewrites (e.g. `become`'s batch expansion) go through `_setattr_and_rebatch_without_record`, which re-allocates a mob's rows. Recorded history stays with the old rows, so this is only valid on mobs with fresh history (`detach_history` provides that). A morph that keeps its Mob (`become(..., detach_history=False)`) therefore detaches a drawn primitive first whenever its rows do not already match the target's (`_keep_what_was_drawn`, `_rows_correspond`); without that the finished animation before the morph vanished. A view into a pack (`text[0]`, a `DecimalNumber`'s glyphs) shares its rows with the rest of the pack: it can neither be detached nor rebatched, and both raise.
+
+### Splitting a Mob's rows while an animation runs
+
+`detach_history` leaves the old rows, and an animation still running on them, to a clone that ends at the split. `carry_unfinished` (`animation_timeline/carried_rows.py`) then records one `follow_replaced_rows` event: from the split to the end of that animation it writes to the new rows what the old ones have done since. `become`'s stand-ins, grown parts, dissolves and triangle soups get the same for `location` (`_carry_motion_to`). Nothing is recorded unless an edit made in the open block on those very rows ends after the split (`BlockEdits`), so a script without overlap replays exactly as before. Things to keep true:
+
+- The event declares what it reads (`FunctionApplicationEvent.reads`). Window resolution extends it to where those rows stop changing, and replay materializes them and lifts their lifespan mask for its frames (`show_past_lifespan`); the clone's own mask is re-applied before updaters run.
+- Re-allocating the new rows moves the event onto them (`AttributeTimeline.carry_to_new_rows`), and anything that reads *those* rows with it (`CarriedRows.readers`). With another row count each new row follows the old row nearest to it at the split, through the old rows' linear change for `location`.
+- Inside an open block a span says nothing yet: compare `TimelineEvent._time`, never `.time`, and remember that a nested block with its own `runtime` rescales as it closes.
+
+`test_running_animation_splits.py` compares each case with the same script without the split.
+
+### After replay, the lifespan mask
+
+Materialization zeroes opacity outside a Mob's lifespan, and a fade still running when its Mob was despawned then adds its change to those zeros, so `_replay_state_to_times_inner` applies the mask again after the recorded functions. Without it such a Mob stayed on screen until the fade's end, in a video but not in a still.
 
 ## Audio
 

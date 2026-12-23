@@ -547,7 +547,9 @@ def test_a_primitive_losing_a_child_shrinks_it_away_and_fades_it_out(scene):
     """A square with two children becomes a square with one.
 
     The surplus child shrinks to a point at its own centre while it fades
-    out, and is gone -- collapsed and transparent -- on the last frame.
+    out, and is gone -- collapsed and transparent -- on the last frame. From
+    then on it is no part of the square: a later write on the square cannot
+    bring it back.
     """
     with Off():
         surplus = Circle(radius=0.3, color=YELLOW).move(RIGHT * 2)
@@ -557,9 +559,10 @@ def test_a_primitive_losing_a_child_shrinks_it_away_and_fades_it_out(scene):
         surplus_points = _subtree_points(surplus, 0)
         target = _square_with(Circle(radius=0.2, color=RED).move(UP * 1.5))
     result, start, end = _morph(scene, source, target)
-    shrinking = result.get_non_component_children()[1]
+    assert surplus not in result.get_descendants()
+    assert surplus.is_despawned()
 
-    states = _child_states(scene, shrinking, [start, (start + end) / 2, end])
+    states = _child_states(scene, surplus, [start, (start + end) / 2, end])
 
     (first, first_alpha), (middle, middle_alpha), (last, last_alpha) = states
     torch.testing.assert_close(first, surplus_points, atol=ATOL, rtol=0)
@@ -592,10 +595,14 @@ def test_minimize_movement_pairs_a_primitives_children_by_position(
             Square(size=0.4, color=GREEN).move(RIGHT * 2),
             Circle(radius=0.2, color=RED).move(LEFT * 2),
         )
+    children = source.get_non_component_children()
     result, start, end = _morph(
         scene, source, target, minimize_movement=minimize_movement
     )
-    children = result.get_non_component_children()
+    # Whichever child became it, the result's first child is the target's first.
+    assert [children.index(child) for child in result.get_non_component_children()] == (
+        [1, 0] if minimize_movement else [0, 1]
+    )
 
     def read():
         return [

@@ -15,6 +15,7 @@ dot steered by one stood still for a whole batch and then jumped.
 """
 
 import math
+import warnings
 
 import numpy as np
 import pytest
@@ -24,6 +25,7 @@ import algan.manim as mn
 from algan import (
     DOWN,
     LEFT,
+    ORIGIN,
     RIGHT,
     SMOKE_TEST,
     UP,
@@ -43,6 +45,7 @@ from algan import (
     Vector,
     easings,
 )
+from algan.errors import AnimatedBeforeSpawnWarning
 
 FRAMES = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0])
 MANIM_BUFF = 0.25
@@ -269,3 +272,76 @@ def test_a_dot_steered_by_a_tracker_renders(tmp_path):
         result = scene.save_video(tmp_path / "tracker.mp4", SMOKE_TEST)
 
     assert result.status == "rendered"
+
+
+def _to_the_dot(mob, dot):
+    mob.put_start_and_end_on(ORIGIN, dot.get_center())
+
+
+@pytest.mark.parametrize(
+    ("build", "follow"),
+    [
+        (lambda: Arrow(ORIGIN, RIGHT), _to_the_dot),
+        (lambda: mn.Line(ORIGIN, RIGHT), _to_the_dot),
+        (
+            lambda: Arrow(ORIGIN, RIGHT),
+            lambda m, dot: m.become(Arrow(ORIGIN, dot.get_center(), buff=0)),
+        ),
+        (
+            # A write first: calling it again for each frame would repeat it.
+            lambda: mn.Line(ORIGIN, RIGHT),
+            lambda m, dot: (
+                m.move(RIGHT),
+                m.become(mn.Line(ORIGIN, dot.get_center())),
+            ),
+        ),
+        (
+            lambda: mn.VMobject(),
+            lambda m, dot: m.set_points_as_corners([ORIGIN, dot.get_center()]),
+        ),
+        (
+            lambda: mn.Square(),
+            lambda m, dot: m.move_to(dot.get_center() / 2).scale_to_fit_width(
+                dot.location[..., :1]
+            ),
+        ),
+    ],
+)
+def test_a_position_handed_to_manim_is_each_frames(build, follow):
+    """REGRESSION. A batch of frames read ``dot.get_center()`` as one row per
+    frame, which Manim took for several points: "could not broadcast input
+    array", "too many values to unpack". Redrawing an ``Arrow`` between two
+    moving Mobs, Manim's ``always_redraw``, could not be rendered.
+    """
+    with Scene(SMOKE_TEST) as scene:
+        dot = Dot(RIGHT).spawn(animate=False)
+        mob = build().spawn(animate=False)
+        mob.add_updater(lambda m, t: follow(m, dot))
+        with Sync(runtime=2):
+            dot.move(RIGHT * 2)
+
+        scene.timeline_manager.set_state_to_times(FRAMES)
+        reach = dot.location[..., 0].reshape(-1)
+        assert len(set(reach.tolist())) == len(FRAMES)
+        box = mob.get_bounding_box()[..., 0]
+        _close(box.amax(-1).reshape(-1), reach)
+        _close(box.amin(-1).reshape(-1), torch.zeros(len(FRAMES)))
+
+
+def test_setting_an_unspawned_tracker_that_drives_an_updater_warns():
+    """Manim never adds a tracker to the Scene. Here it then jumps to its last
+    value for the whole video, which used to happen in silence.
+    """
+    with Scene(SMOKE_TEST):
+        x = mn.ValueTracker(0)
+        x.set_value(1)
+        dot = Dot().spawn(animate=False)
+        dot.add_updater(lambda m, t: m.move_to(RIGHT * x.get_value()))
+        with pytest.warns(AnimatedBeforeSpawnWarning, match="has not been spawned"):
+            x.set_value(5)
+
+        spawned = mn.ComplexValueTracker(0).spawn(animate=False)
+        dot.add_updater(lambda m, t: m.move(RIGHT * spawned.get_value().real))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            spawned.set_value(2)

@@ -153,6 +153,33 @@ def test_an_edit_that_adds_parts_rebuilds_them_on_screen():
         assert not ax.x_axis.is_despawned()
 
 
+def _red_drawn(owner, path):
+    owner.scene.save_frame(str(path), SMOKE_TEST.set(resolution=(320, 180)))
+    return _red_pixels(path)
+
+
+@pytest.mark.parametrize("spawned", [True, False])
+def test_a_part_looked_up_after_an_edit_that_adds_parts_is_on_screen(spawned, tmp_path):
+    """The axes stood for a copy of their Manim object after such an edit, while
+    the rebuilt parts held the original's nodes, so ``x_axis`` was a Mob nothing
+    drew. Nothing is looked up before the edit here: that hid it.
+    """
+    with Scene(SMOKE_TEST):
+        ax = Axes(x_range=[0, 4], y_range=[0, 4])
+        if spawned:
+            ax.spawn(animate=False)
+        backing = ax.manim_mobject
+
+        ax.add_coordinates()
+
+        assert ax.manim_mobject is backing
+        assert _drawn(ax, ax.x_axis)
+        with Off():
+            ax.x_axis.color = RED
+            ax.spawn(animate=False)
+        assert _red_drawn(ax, tmp_path / "axes.png") > 100
+
+
 def test_a_part_replaced_by_become_survives_later_manim_edits():
     """``become`` splices its result in; the next Manim edit has to keep it."""
     with Scene():

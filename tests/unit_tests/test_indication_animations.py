@@ -14,6 +14,8 @@ that produce no error at all:
 
 from __future__ import annotations
 
+import warnings
+
 import pytest
 import torch
 
@@ -22,6 +24,10 @@ from algan import (
     Blink,
     Circle,
     Circumscribe,
+    Color,
+    Cube,
+    DecimalNumber,
+    DrawBorderThenFill,
     Flash,
     FocusOn,
     Group,
@@ -40,6 +46,7 @@ from algan import (
 )
 from algan.constants.color import BLUE, PURE_GREEN
 from algan.constants.spatial import RIGHT
+from algan.errors import UnsupportedFeatureWarning
 
 
 def _elapsed(scene):
@@ -355,7 +362,8 @@ def test_indicate_pulses_a_manim_backed_mob(scene, make):
 
 
 def _alpha(mob):
-    return float(mob.color[..., -1].max())
+    """The alpha the Mob is drawn with: its color's, times its ``opacity``."""
+    return float((mob.color[..., -1:] * mob.opacity).max())
 
 
 def test_blink_leaves_the_mob_visible_unless_asked_to_hide_it(scene):
@@ -368,12 +376,79 @@ def test_blink_leaves_the_mob_visible_unless_asked_to_hide_it(scene):
     with Seq():
         Blink(hidden, time_on=0.1, time_off=0.1, blinks=1, hide_at_end=True)
 
-    # Blink fades through the colour's alpha channel, not through ``opacity``,
-    # so that parts carrying their own colours keep them.
     scene.timeline_manager.set_state_to_times(torch.tensor([end - 1e-3]))
     assert _alpha(visible) > 0.5
     scene.timeline_manager.set_state_to_times(torch.tensor([_elapsed(scene) - 1e-3]))
     assert _alpha(hidden) == pytest.approx(0.0, abs=1e-4)
+
+
+@pytest.mark.parametrize("translucent", ["opacity", "fill_opacity", "color"])
+def test_blink_brings_each_part_back_as_it_was(scene, translucent):
+    """It set every alpha to 1, and a part whose own opacity was set stayed at 0."""
+    with Off():
+        square = Square(color=BLUE)
+        if translucent == "color":
+            square.color = Color("#0000FF").set_opacity(0.4)
+        else:
+            setattr(square, translucent, 0.4)
+        group = Group(square, Circle(color=PURE_GREEN)).spawn()
+    before = [(_alpha(part.grid), _alpha(part.border_grid)) for part in group]
+    start = _elapsed(scene)
+    Blink(group, time_on=0.1, time_off=0.1, blinks=2, hide_at_end=True)
+    Blink(group, time_on=0.1, time_off=0.1, blinks=1)
+    # Each blink's middle: shown, hidden, shown, hidden, shown, hidden, shown.
+    for index in range(7):
+        scene.timeline_manager.set_state_to_times(
+            torch.tensor([start + 0.05 + 0.1 * index])
+        )
+        now = [(_alpha(part.grid), _alpha(part.border_grid)) for part in group]
+        expected = [(0.0, 0.0)] * 2 if index % 2 else before
+        assert now == [pytest.approx(pair, abs=1e-5) for pair in expected]
+
+
+@pytest.mark.parametrize("attribute", ["fill_opacity", "stroke_opacity"])
+def test_a_fade_through_color_brings_back_a_part_whose_opacity_was_set(
+    scene, attribute
+):
+    """A color of alpha 1 keeps the alpha of such a part, which was 0 by then."""
+    with Off():
+        faded, drawn = (Square(color=BLUE, stroke_width=4) for _ in range(2))
+        for square in (faded, drawn):
+            setattr(square, attribute, 1)
+            square.spawn()
+    before = [(_alpha(m.grid), _alpha(m.border_grid)) for m in (faded, drawn)]
+    faded.set_opacity_via_color(0)
+    faded.set_opacity_via_color(1)
+    DrawBorderThenFill(drawn)
+    scene.timeline_manager.set_state_to_times(torch.tensor([_elapsed(scene) + 0.01]))
+    after = [(_alpha(m.grid), _alpha(m.border_grid)) for m in (faded, drawn)]
+    assert after == [pytest.approx(pair, abs=1e-5) for pair in before]
+
+
+@pytest.mark.parametrize(
+    "flash", [ShowPassingFlash, ShowPassingFlashWithThinningStrokeWidth]
+)
+def test_a_flash_along_a_mob_without_curves_says_so(scene, flash):
+    """It did nothing at all, silently."""
+    with Off():
+        cube = Cube().spawn()
+        group = Group(Cube(), Square()).spawn()
+    with pytest.warns(UnsupportedFeatureWarning, match="Cube has none") as caught:
+        flash(cube, runtime=0.5)
+    assert caught[0].filename == __file__
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        flash(group, runtime=0.5)
+
+
+def test_a_number_is_drawn_through_the_glyphs_it_shows(scene):
+    """It traced all ten digits of each place, and lost its sign and point."""
+    with Off():
+        number = DecimalNumber(-3.14).spawn()
+    shown = len(number._drawn_glyphs())
+    assert shown == 5
+    assert len(DrawBorderThenFill(number)) == shown
+    assert len(number._drawn_glyphs()) == shown
 
 
 # --------------------------------------------------------------------------

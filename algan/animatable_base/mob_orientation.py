@@ -20,7 +20,11 @@ from algan.geometry.geometry import (
     get_rotation_between_3d_vectors,
     rotate_vector_around_axis,
 )
-from algan.utils.api_renames import _warn_if_angle_looks_like_radians
+from algan.utils.api_renames import (
+    _ROTATE_MANIM_KEYWORDS,
+    _answers_manim_keywords,
+    _warn_if_angle_looks_like_radians,
+)
 from algan.utils.tensor_utils import (
     cast_to_direction,
     cast_to_tensor,
@@ -135,6 +139,7 @@ class MobOrientationMixin:
         self.basis = cast_to_tensor(squish(torch.eye(3)))
         return self
 
+    @_answers_manim_keywords(**_ROTATE_MANIM_KEYWORDS)
     @_warns_if_angle_looks_like_radians
     @animated_function(
         animated_args={"angle": 0},

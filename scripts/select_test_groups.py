@@ -445,6 +445,32 @@ ALWAYS_CI = (
 # carries them, as well as the whole CI group, and the greedy pass spends the
 # rest of its budget around them.
 ALWAYS_PRE_PR = (
+    # Animating a Mob that become() replaced warns, and one still on screen does
+    # not; a copy of a Mob built with add_to_scene=False draws all its parts.
+    "tests/unit_tests/test_departed_mob_warnings.py::",
+    "tests/unit_tests/test_off_scene_templates.py::",
+    # A Manim Mob a morph changed answers for what it became, and a child
+    # attached to one survives a Manim edit.
+    "tests/unit_tests/test_manim_compat_morphs.py::",
+    # A clone, an orientation written over itself and a group built one Mob at a
+    # time end up as they would without their shortcuts.
+    "tests/unit_tests/test_authoring_shortcuts.py::",
+    # A shape tilted by a matrix is drawn tilted, and one carried by its points
+    # turns about where it now is.
+    "tests/unit_tests/test_carried_frames.py::",
+    # A Mob whose rows change while an animation runs goes on with it, and an
+    # in-place morph keeps the animation before it.
+    "tests/unit_tests/test_running_animation_splits.py::",
+    # An updater reads a Mob that morphs as it is drawn on each frame, and leaves
+    # one where it brought it.
+    "tests/unit_tests/test_updaters_across_morphs.py::",
+    # What the vendored Manim computes for itself in place of a slow import.
+    "tests/unit_tests/test_vendored_manim_deferred_imports.py::",
+    # What a morph leaves behind can be indexed, coloured and morphed again.
+    "tests/unit_tests/test_morph_become.py::test_glyphs_a_morph_grew_stay_in_the_frames_before_the_next_one",
+    "tests/unit_tests/test_morph_become.py::test_a_shape_that_became_text_can_become_something_else",
+    "tests/unit_tests/test_morph_become.py::test_indexing_what_became_text_gives_the_glyphs_on_screen",
+    "tests/unit_tests/test_morph_become.py::test_minimize_movement_keeps_a_texts_colors_on_their_glyphs",
     # Which resolve variant each launch specialises on, and which scenes reach it.
     "tests/unit_tests/test_sheet_resolve_variants.py::",
     # A live CameraView's windows share one arena, one prep worker and each

@@ -44,12 +44,29 @@ class BatchedMobViewSequence(Sequence):
     caller indexes or iterates over that element, and is cached so repeated
     indexing has the same object identity as an ordinary list of mobs.  The
     clone shares the packed mob's timeline rows; only ``data_sub_inds`` differs.
+
+    ``rows`` names the member of ``mob`` each element is a view of, for a pack
+    that holds members which are not elements of this sequence: a morph from
+    five glyphs to three ends as a pack of five, two of them shrunk away.
+    ``None`` means element ``i`` is member ``i``.
     """
 
-    def __init__(self, mob, size):
+    def __init__(self, mob, size, rows=None):
         self.mob = mob
         self.size = int(size)
+        self.rows = None if rows is None else tuple(int(row) for row in rows)
         self._views = {}
+
+    def onto(self, mob, members=None):
+        """This sequence over ``mob``, which has taken the place of its pack.
+
+        ``members[i]`` is the member of ``mob`` that stands for member ``i`` of
+        the old pack; ``None`` means the same one.
+        """
+        rows = self.rows
+        if members is not None:
+            rows = [members[i] for i in (range(self.size) if rows is None else rows)]
+        return self.__class__(mob, self.size, rows)
 
     def __len__(self):
         return self.size
@@ -66,6 +83,7 @@ class BatchedMobViewSequence(Sequence):
         memo[id(self)] = clone
         clone.mob = copy.deepcopy(self.mob, memo)
         clone.size = self.size
+        clone.rows = self.rows
         clone._views = {}
         return clone
 
@@ -83,7 +101,9 @@ class BatchedMobViewSequence(Sequence):
         if item < 0 or item >= self.size:
             raise IndexError("batched mob view index out of range")
         if item not in self._views:
-            self._views[item] = self.mob[item]
+            self._views[item] = self.mob._view_of_members(
+                item if self.rows is None else self.rows[item]
+            )
         return self._views[item]
 
 
@@ -265,7 +285,7 @@ def batch_mobs(
         # component. Register the pack itself instead.
         batch_mob = mobs[0].clone(recursive=False, clone_data=True, add_to_scene=False)
         if add_to_scene:
-            scene.add_actor(batch_mob)
+            scene._register_actor(batch_mob)
             mobs[0].animation_manager.context.add_mob(batch_mob)
         for attr in batch_mob.animatable_attrs:
             if not all(hasattr(mob, attr) for mob in mobs):

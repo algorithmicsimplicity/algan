@@ -298,7 +298,7 @@ can run in parallel with a visual change inside a narration segment:
         with Sync():
             with Audio("whoosh.wav"):
                 pass
-            mob.become(Triangle(add_to_scene=False))
+            mob = mob.become(Triangle(add_to_scene=False))
 
 See Also
 ========

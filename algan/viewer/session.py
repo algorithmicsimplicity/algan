@@ -577,11 +577,15 @@ class ViewerSession:
     def _inspect_pixel(self, frame, x, y):
         """The inspection itself: one capture-armed render, read at one pixel."""
         with self._scene():
+            # Armed as the object-id pass arms it: the render then notes which
+            # Mob each surface and each circuit came from.
+            self.scene._aux_id_registry = sources = {}
             fragment_capture.arm()
             try:
                 self._render_range(frame, frame + 1, store=False)
             finally:
                 captures = fragment_capture.disarm()
+                del self.scene._aux_id_registry
             if not captures:
                 return {
                     "available": False,
@@ -598,7 +602,7 @@ class ViewerSession:
             fragments = []
             raw = 0
             for capture in captures:
-                record = PixelRecord(capture, by_id)
+                record = PixelRecord(capture, by_id, sources)
                 if record.width != self.width or record.height != self.height:
                     continue
                 for frame_rel in _frame_rels(record):
@@ -606,7 +610,7 @@ class ViewerSession:
                     if found:
                         fragments.extend(found)
                         raw += record.raw_fragment_count(x, y, frame_rel)
-            self._annotate(fragments, frame)
+            self._annotate(fragments, frame, {**by_id, **sources})
         return {
             "available": True,
             "frame": frame,
@@ -617,36 +621,32 @@ class ViewerSession:
             "raw_fragments": raw,
         }
 
-    def _annotate(self, fragments, frame):
-        """Fill in each fragment's owning Mob's authored colour at this frame.
+    def _annotate(self, fragments, frame, mobs):
+        """Fill in how opaque each fragment's Mob was authored to be.
 
-        The colour fetch's own fifth lane is not the opacity a user authored, so
-        the number the panel labels as opacity comes from the timeline instead.
-        Read once for the whole list, since materializing is not cheap.
+        A circuit's colour fetch says so itself. A mesh's fifth lane is encoded
+        by the merge, so there the number comes from the timeline: the drawn
+        part's ``opacity`` times its color's alpha. Read once for the whole
+        list, since materializing is not cheap.
         """
-        wanted = {f["mob_id"] for f in fragments if f.get("mob_id") is not None}
-        if not wanted:
-            return
-        index = hierarchy.mob_by_timeline_id(self.scene)
-        colours = {}
-        # One materialization for every mob in the list, not one each: holding
-        # the timeline at a time is the expensive half of the read.
-        with hierarchy.materialized(self.scene, self.time_of(frame)):
-            for mob_id in wanted:
-                mob = index.get(mob_id)
-                if mob is None:
-                    continue
-                for row in hierarchy.attributes_of(self.scene, mob):
-                    if row["name"] == "color" and row["value"]:
-                        colours[mob_id] = row["value"]
+        opacities = {}
+        meshes = {
+            f["part_id"]
+            for f in fragments
+            if f["kind"] == "triangle" and f["part_id"] in mobs
+        }
+        if meshes:
+            with hierarchy.materialized(self.scene, self.time_of(frame)):
+                for part_id in meshes:
+                    opacities[part_id] = hierarchy.authored_opacity(
+                        self.scene, mobs[part_id]
+                    )
         for fragment in fragments:
-            colour = colours.get(fragment.get("mob_id"))
-            if colour and len(colour) >= 5:
-                fragment["mob_color"] = colour[:3]
-                fragment["opacity"] = colour[4]
-            else:
-                fragment["mob_color"] = None
-                fragment["opacity"] = None
+            fragment["opacity"] = (
+                fragment["material_alpha"]
+                if fragment["kind"] == "circuit"
+                else opacities.get(fragment["part_id"])
+            )
 
     # -- rendering --------------------------------------------------------
 

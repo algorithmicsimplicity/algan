@@ -41,7 +41,7 @@ from algan.animation_timeline.animation_contexts import (
     Sync,
     active_scene_for_new_mob,
 )
-from algan.animation_timeline.timeline import EditRecord, _opt_disabled
+from algan.animation_timeline.timeline import _opt_disabled
 from algan.constants.color import *
 from algan.errors import AlganConfigurationError, _user_stacklevel
 from algan.geometry.geometry import (
@@ -2864,301 +2864,6 @@ class Surface(Mob):
             *leading_shape, new_width * new_height, channels
         )
 
-    def _capture_resolution_boundary_events(self):
-        """Capture transform events that begin at a topology split.
-
-        A transform recorded earlier in the same ``Sync`` starts at the
-        instant ``detach_history`` replaces this surface. It must migrate to
-        the replacement topology; moving it to the historical clone makes it
-        invisible because that clone despawns at the same instant. The
-        transform may be owned by this surface or by an ancestor whose
-        recursive edit also contains rows belonging to other mobs.
-        """
-        timeline = self.scene.timeline_manager
-        detach_time = self.animation_manager.context.timespan.current_time
-        descendants = self.get_descendants()
-        captured = []
-
-        for event in timeline.function_timeline.function_applications:
-            if event.time.start < detach_time:
-                continue
-
-            edits = []
-            touches_surface = False
-            # The EditRecord behind each entry is carried alongside it (see
-            # FunctionApplicationEvent.recorded_edit_records), so it does not
-            # have to be found by searching the attribute's whole edit log --
-            # which made a topology split cost the length of the scene so far,
-            # once per recorded edit of every event at the boundary.
-            records = event.recorded_edit_records
-            aligned = len(records) == len(event.recorded_edits)
-            for position, (attr, mob_id, recursive, indexes) in enumerate(
-                event.recorded_edits
-            ):
-                attr_timeline = timeline.attr_to_timeline[attr]
-                if aligned:
-                    source = records[position]
-                else:
-                    source = next(
-                        (
-                            edit
-                            for edit in attr_timeline.edits
-                            if edit.event is event and edit.indexes is indexes
-                        ),
-                        None,
-                    )
-                if source is None:
-                    edits = None
-                    break
-                touches_surface = touches_surface or any(
-                    mob.id in attr_timeline.mob_id_to_inds
-                    and torch.any(
-                        torch.isin(
-                            source.indexes,
-                            attr_timeline.mob_id_to_inds[mob.id],
-                        )
-                    )
-                    for mob in descendants
-                )
-                edits.append(
-                    {
-                        "attr": attr,
-                        "mob_id": mob_id,
-                        "recursive": recursive,
-                        "source": source,
-                        "indexes": indexes.clone(),
-                        "values": source.values.clone(),
-                        "time": source.time,
-                        "seq": source.seq,
-                    }
-                )
-            if edits is not None and touches_surface:
-                captured.append(
-                    {
-                        "event": event,
-                        "caller": event.caller,
-                        "edits": edits,
-                    }
-                )
-
-        attrs = {
-            edit["attr"]
-            for captured_event in captured
-            for edit in captured_event["edits"]
-        }
-        owner_rows = {
-            (attr, mob.id): timeline.attr_to_timeline[attr]
-            .mob_id_to_inds[mob.id]
-            .clone()
-            for attr in attrs
-            for mob in descendants
-            if mob.id in timeline.attr_to_timeline[attr].mob_id_to_inds
-        }
-        current_location = self.location.clone()
-        current_basis = self.basis.clone()
-        for captured_event in captured:
-            captured_event["current_location"] = current_location
-            captured_event["current_basis"] = current_basis
-            captured_event["pre_location"] = current_location
-            captured_event["pre_basis"] = current_basis
-            for edit in captured_event["edits"]:
-                if edit["attr"] not in ("location", "basis"):
-                    continue
-                surface_rows = owner_rows.get((edit["attr"], self.id))
-                if surface_rows is None:
-                    continue
-                surface_mask = torch.isin(edit["indexes"], surface_rows)
-                if not torch.any(surface_mask):
-                    continue
-                captured_event[f"pre_{edit['attr']}"] = edit["values"][:, surface_mask]
-        return captured, owner_rows
-
-    def _map_resolution_boundary_block(
-        self,
-        attr,
-        owner,
-        values,
-        old_width,
-        old_height,
-        new_width,
-        new_height,
-        new_surface_points,
-        captured_event,
-    ):
-        if owner is not self.grid:
-            return values
-        if values.shape[-2] != old_width * old_height:
-            # Shared grid attributes such as ``basis`` retain a singleton row
-            # regardless of the number of sampled vertices.
-            return values
-
-        if attr == "location":
-            # Resolution changes accompany affine Mob transforms.  Map the new
-            # analytic grid through the exact parent transform captured by the
-            # event, avoiding a numerically unstable least-squares fit.
-            new_points = new_surface_points.to(values)
-            local_points = map_global_to_local_coords(
-                captured_event["current_location"].to(values),
-                captured_event["current_basis"].to(values),
-                new_points,
-            )
-            return map_local_to_global_coords(
-                captured_event["pre_location"].to(values),
-                captured_event["pre_basis"].to(values),
-                local_points,
-            )
-
-        return self._resample_grid_value(
-            values, old_width, old_height, new_width, new_height
-        )
-
-    def _migrate_resolution_boundary_events(
-        self,
-        captured,
-        owner_rows,
-        old_width,
-        old_height,
-        new_surface_points,
-    ):
-        timeline = self.scene.timeline_manager
-        surface_owners = self.get_descendants()
-
-        for captured_event in captured:
-            event = captured_event["event"]
-            caller = captured_event["caller"]
-            caller_descendants = (
-                caller.get_descendants()
-                if hasattr(caller, "get_descendants")
-                else [caller]
-            )
-            id_to_target = {mob.id: mob for mob in caller_descendants}
-            migrated_edits = []
-            pending_records = []
-            try:
-                for edit in captured_event["edits"]:
-                    attr = edit["attr"]
-                    target = id_to_target[edit["mob_id"]]
-                    attr_timeline = timeline.attr_to_timeline[attr]
-                    new_indexes = target._get_attr_ranges(
-                        attr, include_descendants=edit["recursive"]
-                    ).tensor()
-                    index_blocks = []
-                    value_blocks = []
-                    internal_old_mask = torch.zeros_like(
-                        edit["indexes"], dtype=torch.bool
-                    )
-
-                    for owner in surface_owners:
-                        old_owner_rows = owner_rows.get((attr, owner.id))
-                        new_owner_rows = attr_timeline.mob_id_to_inds.get(owner.id)
-                        if old_owner_rows is None or new_owner_rows is None:
-                            continue
-                        old_mask = torch.isin(edit["indexes"], old_owner_rows)
-                        if not torch.any(old_mask):
-                            continue
-                        internal_old_mask |= old_mask
-                        new_mask = torch.isin(new_indexes, new_owner_rows)
-                        if not torch.any(new_mask):
-                            raise ValueError(
-                                "could not find replacement animation rows"
-                            )
-                        block = self._map_resolution_boundary_block(
-                            attr,
-                            owner,
-                            edit["values"][:, old_mask],
-                            old_width,
-                            old_height,
-                            self.grid_width,
-                            self.grid_height,
-                            new_surface_points,
-                            captured_event,
-                        )
-                        owner_new_indexes = new_indexes[new_mask]
-                        if block.shape[-2] != owner_new_indexes.numel():
-                            raise ValueError(
-                                "could not map animation rows to new surface resolution"
-                            )
-                        index_blocks.append(owner_new_indexes)
-                        value_blocks.append(block)
-
-                    if not torch.any(internal_old_mask):
-                        migrated_edits.append(
-                            (
-                                attr,
-                                edit["mob_id"],
-                                edit["recursive"],
-                                edit["source"].indexes,
-                            )
-                        )
-                        continue
-
-                    external_mask = ~internal_old_mask
-                    if torch.any(external_mask):
-                        index_blocks.append(edit["indexes"][external_mask])
-                        value_blocks.append(edit["values"][:, external_mask])
-
-                    combined_indexes = torch.cat(index_blocks)
-                    combined_values = torch.cat(value_blocks, dim=-2)
-                    order = torch.argsort(combined_indexes)
-                    combined_indexes = combined_indexes[order]
-                    combined_values = combined_values[:, order]
-                    if not torch.equal(combined_indexes, new_indexes):
-                        raise ValueError(
-                            "incomplete animation-row migration for surface resolution"
-                        )
-                    record = EditRecord(
-                        new_indexes,
-                        combined_values,
-                        edit["time"],
-                        edit["seq"],
-                        event,
-                    )
-                    pending_records.append(
-                        (
-                            attr,
-                            attr_timeline,
-                            edit["source"],
-                            edit["indexes"][internal_old_mask],
-                            edit["values"][:, internal_old_mask],
-                            record,
-                        )
-                    )
-                    migrated_edits.append(
-                        (
-                            attr,
-                            edit["mob_id"],
-                            edit["recursive"],
-                            new_indexes,
-                        )
-                    )
-            except (KeyError, RuntimeError, ValueError):
-                # Leave an unsupported callback on the historical topology
-                # rather than partially migrating its row history.
-                continue
-
-            for (
-                attr,
-                attr_timeline,
-                source,
-                historical_indexes,
-                historical_values,
-                record,
-            ) in pending_records:
-                # The old surface remains visible before the topology split,
-                # so retain its portion of the original edit for that
-                # historical clone. External rows move exclusively into the
-                # replacement record to avoid duplicating an ancestor edit.
-                source.indexes = historical_indexes
-                source.values = historical_values
-                source.replay_end = None
-                timeline.register_migrated_edit(attr, attr_timeline, source, record)
-                attr_timeline.invalidate_prepared_queries()
-            event.recorded_edits = migrated_edits
-            # Through the timeline, not by assignment: the caller index has to
-            # follow the move (see FunctionTimeline.retarget_caller).
-            timeline.function_timeline.retarget_caller(event, captured_event["caller"])
-            event.replay_end = None
-
     def _change_resolution(self, grid_width, grid_height, surface_function=None):
         grid_width = int(grid_width)
         grid_height = int(grid_height)
@@ -3173,8 +2878,6 @@ class Surface(Mob):
 
         old_width, old_height = self.grid_width, self.grid_height
         old_count = old_width * old_height
-        boundary_events = []
-        boundary_owner_rows = {}
         old_values = {}
         for attr in dict.fromkeys(self.grid.animatable_attrs):
             try:
@@ -3189,9 +2892,6 @@ class Surface(Mob):
             # detach_history transfers the old topology to a frozen clone and
             # leaves this surface with fresh timeline rows for the new shape.
             if self.is_spawned():
-                boundary_events, boundary_owner_rows = (
-                    self._capture_resolution_boundary_events()
-                )
                 self.detach_history()
             self.grid_width = grid_width
             self.grid_height = grid_height
@@ -3220,15 +2920,6 @@ class Surface(Mob):
 
             self.grid.batch_size = grid_width * grid_height
             self._memory_per_timestep_cache = None
-            if boundary_events:
-                new_surface_points = surface_function(base_grid).reshape(-1, 3)
-                self._migrate_resolution_boundary_events(
-                    boundary_events,
-                    boundary_owner_rows,
-                    old_width,
-                    old_height,
-                    new_surface_points,
-                )
         finally:
             self._resolution_update_in_progress = False
         return self

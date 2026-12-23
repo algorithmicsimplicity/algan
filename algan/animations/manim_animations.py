@@ -35,13 +35,17 @@ def _outlines(mob):
     A curve is traced as itself, a text glyph by glyph, and anything else
     through its parts: iterating a Text gives a Group per glyph, a Group's
     children may be Groups too, and a ``MathTex`` is an empty curve holding
-    its glyphs -- none of which has an outline of its own to trace.
+    its glyphs -- none of which has an outline of its own to trace. A
+    ``DecimalNumber`` holds ten glyphs per digit; those it shows are traced.
     """
     from algan.mobs.bezier_circuit import BezierCircuitCubic
+    from algan.mobs.numeric_display import DecimalNumber
     from algan.mobs.text import Tex
 
     if isinstance(mob, Tex):
         return list(mob.character_mobs)
+    if isinstance(mob, DecimalNumber):
+        return mob._drawn_glyphs()
     if isinstance(mob, BezierCircuitCubic) and not (mob.empty and mob.children):
         return [mob]
     return [outline for child in mob.children for outline in _outlines(child)]
@@ -111,7 +115,7 @@ def DrawBorderThenFill(
     --------
     :meth:`~algan.mobs.text.Tex.write` : the same animation over a text's glyphs.
     """
-    from algan.animatable_base.mob import Mob
+    from algan.animatable_base.mob import Mob, _writing_alpha
 
     if isinstance(mobs, Mob):
         mobs = [mobs]
@@ -141,7 +145,9 @@ def DrawBorderThenFill(
         lag_ratio = min(4.0 / max(1.0, length), 0.2)
 
     original_styles = []
-    with Off(animation_manager=animation_manager):
+    # The fills go to alpha 0 and back, which a plain color write leaves alone on
+    # a Mob whose fill opacity was set: its fill never came back.
+    with _writing_alpha(mobs[0].scene), Off(animation_manager=animation_manager):
         for mob in mobs:
             colors = [
                 (descendant, descendant.color.clone())
@@ -160,11 +166,14 @@ def DrawBorderThenFill(
             if stroke_width is not None:
                 mob.stroke_width = stroke_width
 
-    with Lag(
-        lag_ratio,
-        runtime=runtime,
-        easing=easing,
-        animation_manager=animation_manager,
+    with (
+        _writing_alpha(mobs[0].scene),
+        Lag(
+            lag_ratio,
+            runtime=runtime,
+            easing=easing,
+            animation_manager=animation_manager,
+        ),
     ):
         for mob, (colors, original_stroke_width, outline_color) in zip(
             mobs, original_styles

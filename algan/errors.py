@@ -187,7 +187,13 @@ def __getattr__(name):
 
 
 class DespawnedMobWarning(AlganWarning):
-    """Warns that an operation on a despawned Mob cannot bring it back."""
+    """Warns that an operation on a Mob that has left the video shows nothing.
+
+    Raised by spawning a despawned Mob again, by animating one, and by
+    animating, despawning or morphing a Mob that ``become()`` has replaced.
+    ``become()`` returns the Mob that is on screen afterwards, usually a new
+    one, so the script has to keep it: ``mob = mob.become(other)``.
+    """
 
     code = "ALGAN_DESPAWNED_MOB"
 
@@ -211,6 +217,9 @@ class AnimatedBeforeSpawnWarning(AlganWarning):
     Nothing is recorded for a Mob with nothing on screen: the call is applied
     immediately, so the Mob appears already in its final state. Spawn it before
     the call -- or call it after the block -- to see the change animate.
+
+    Also raised for a ``ValueTracker`` that an updater reads and that is set
+    without having been spawned, since the updater then sees only the last value.
     """
 
     code = "ALGAN_ANIMATED_BEFORE_SPAWN"

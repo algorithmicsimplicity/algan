@@ -521,7 +521,7 @@ in :doc:`../new_user_tutorials/basic_animations` applies. Two things are its own
     curve.draw()                       # trace it on over 1 second
     with Seq(runtime=2):
         curve.rotate(360, UP)          # a 3-D curve turns in space
-    curve.become(other_curve)          # morph into another path
+    curve = curve.become(other_curve)  # morph into another path; keep the result
     curve.stroke_color = BLUE          # cross-fade the stroke
 
 ``stroke_width`` and ``stroke_color`` are animatable attributes like any other.

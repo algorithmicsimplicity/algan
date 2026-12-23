@@ -50,6 +50,7 @@ from algan.mobs.manim_compat import install_opengl_aliases
 from algan.mobs.manim_mob import ManimMob
 from algan.rendering.shaders.material_shaders import manim_shader
 from algan.rendering.shaders.materials import ManimMaterial
+from algan.utils.manim_names import missing_manim_name
 
 _SOURCE_MODULES = (
     _manim_compat,
@@ -122,3 +123,9 @@ __all__ = sorted(
 )
 
 del _module, _name
+
+
+def __getattr__(name):
+    # Manim's animations, Scenes and configuration have no counterpart here;
+    # say what does their job instead.
+    raise AttributeError(missing_manim_name(name))

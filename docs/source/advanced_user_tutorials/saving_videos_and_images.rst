@@ -157,6 +157,11 @@ All of this is H.264, which ``.mp4``, ``.mov``, ``.mkv`` and ``.avi`` hold.
 ``.gif`` with FFmpeg's ``gif`` encoder, one palette per frame. A GIF has no
 audio track, so a Scene's sound is left out of it, with a warning.
 
+Colours are stored as BT.709, limited range, and the file says so, so a colour
+plays back as you wrote it. If your ``ffmpeg_params`` set the colour options
+themselves (``-colorspace``, ``-color_range`` and the like) or add a filter with
+``-vf``, Algan leaves the conversion to FFmpeg and to you.
+
 Exporting additive glow and coverage together
 ==============================================
 

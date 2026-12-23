@@ -210,6 +210,7 @@ input.num:focus { outline: none; border-color: var(--accent); }
 .name:hover { background: #252a33; }
 .name.selected { background: var(--accent); color: #10151a; }
 .name.unspawned { color: var(--dim); font-style: italic; }
+.words { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .badge {
   font-size: 10px;
   color: var(--dim);

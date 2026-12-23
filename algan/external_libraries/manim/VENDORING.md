@@ -144,3 +144,7 @@ Targeted, asserted, one dropped reference each:
     `.svg` published with an atomic rename, under the same content-addressed
     name.
 15. `utils/deprecation.py` -- logs on `algan.manim`, as in 6.
+16. `mobject/graph.py` -- networkx is imported by the first graph rather than
+    by `import algan`, through `manim/_compat.py`'s `LazyModule`.
+17. `utils/space_ops.py` -- `rotation_matrix` works the matrix out itself, the
+    way SciPy does. Upstream imported `scipy.spatial` for that one call.

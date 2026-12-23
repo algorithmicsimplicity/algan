@@ -419,8 +419,11 @@ function renderFragments(data) {
     const rows = [
       ["depth", f.depth.toFixed(5)],
       ["mesh_id", f.mesh_id === null ? "—" : f.mesh_id],
-      ["mob", f.mob || "—"],
+      ["mob", f.mob ? `${f.mob} ${f.words || ""}`.trim() : "—"],
     ];
+    // The piece of the Mob that drew this pixel, when it is a Mob of its own,
+    // as a Text's glyphs are.
+    if (f.part) rows.push(["part", f.part]);
     // A circuit has no triangle surface id; it has a circuit index instead.
     if (f.kind === "circuit") {
       rows.push(["circuit", f.circuit], ["border", f.border.toFixed(3)]);
@@ -463,6 +466,13 @@ function nodeRow(node) {
   name.title = node.spawned ? node.label : `${node.label} (never spawned)`;
 
   row.append(arrow, name);
+  if (node.words) {
+    // What a text says, since "Text #7" does not tell two labels apart.
+    const words = document.createElement("span");
+    words.className = "hint words";
+    words.textContent = node.words;
+    row.append(words);
+  }
   if (node.kind !== "mob") {
     const badge = document.createElement("span");
     badge.className = "badge";

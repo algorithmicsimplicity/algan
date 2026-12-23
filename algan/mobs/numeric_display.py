@@ -24,7 +24,7 @@ from algan.animatable_base.animatable import (
     _reports_refused_keywords,
     animated_function,
 )
-from algan.animatable_base.mob import Mob
+from algan.animatable_base.mob import Mob, _writing_alpha
 from algan.animation_timeline.animation_contexts import (
     NoExtra,
     Off,
@@ -69,12 +69,7 @@ def _show_glyphs(circuit, shown, alphas):
     without revealing the hidden ones, and a value change replayed during a
     fade never undoes the fade.
     """
-    scene = circuit.scene
-    # A deliberate alpha write, not a recolor that should keep the old alpha
-    # (Mob._keep_explicit_alpha).
-    previous = getattr(scene, "_writing_component_alpha", False)
-    scene._writing_component_alpha = True
-    try:
+    with _writing_alpha(circuit.scene):
         for part, alpha in zip((circuit.grid, circuit.border_grid), alphas):
             colors = part.get_animated_attribute("color")
             alpha = (shown * alpha).to(device=colors.device, dtype=colors.dtype)
@@ -86,8 +81,6 @@ def _show_glyphs(circuit, shown, alphas):
             colors = colors.expand(*rows, colors.shape[-1]).clone()
             colors[..., -1:] = alpha
             part.set_animated_attribute("color", colors, recursive=False)
-    finally:
-        scene._writing_component_alpha = previous
 
 
 def _drawn_members(circuit):
@@ -513,13 +506,11 @@ class DecimalNumber(Mob):
     def _morphs_through_stand_in(self):
         return True
 
-    def _morph_stand_in(self):
-        """The glyphs this number draws, packed as a Tex packs its own, for
-        ``become`` to morph.
+    def _drawn_glyphs(self):
+        """The glyphs this number shows now, from left to right.
 
         Each digit slot holds every glyph it can show and draws one of them
-        (:func:`_show_glyphs`), so a morph of the slots themselves pairs the
-        target with glyphs that are never drawn and ends invisible.
+        (:func:`_show_glyphs`).
         """
         glyphs = []
         for circuit in self.get_descendants():
@@ -530,17 +521,150 @@ class DecimalNumber(Mob):
                 # The sign or the point: a glyph of the placeholder.
                 members = [circuit] if bool(drawn.any()) else []
             else:
-                members = [circuit[int(k)] for k in torch.nonzero(drawn).flatten()]
-            glyphs.extend(
-                member.clone(add_to_scene=False, spawn=False) for member in members
-            )
+                members = [
+                    circuit._view_of_members(int(k))
+                    for k in torch.nonzero(drawn).flatten()
+                ]
+            glyphs.extend(members)
+        # Left to right, as the glyphs of the text the number reads as.
+        glyphs.sort(key=lambda glyph: float(glyph.get_center().reshape(-1)[0]))
+        return glyphs
+
+    def _morph_stand_in(self):
+        """The glyphs this number draws, packed as a Tex packs its own, for
+        ``become`` to morph.
+
+        A morph of the digit slots themselves pairs the target with glyphs that
+        are never drawn and ends invisible.
+        """
+        glyphs = [
+            glyph.clone(add_to_scene=False, spawn=False)
+            for glyph in self._drawn_glyphs()
+        ]
         if not glyphs:
             # Nothing drawn (a fully transparent color): the target grows
             # from nothing, as from an empty Group.
             return Group(scene=self.scene)
-        # Left to right, as the glyphs of the text the number reads as.
-        glyphs.sort(key=lambda glyph: float(glyph.get_center().reshape(-1)[0]))
         return batch_mobs(glyphs)
+
+    def become(
+        self,
+        other_mob: Mob,
+        *,
+        detach_history: bool | None = None,
+        minimize_movement: bool = False,
+        strategy: str = "auto",
+    ) -> Mob:
+        """Morph this number into another Mob; see :meth:`.Mob.become`.
+
+        Where the morph keeps this Mob -- inside an updater, or with
+        ``detach_history=False`` -- another number is the one thing it can turn
+        into, and it counts there: it takes on the other's value, place, size
+        and color. ``number.become(DecimalNumber(t))`` in an updater redraws the
+        number each frame, as :meth:`set_value` would.
+
+        Animation
+        ---------
+        Recorded over the current context's runtime (1 second by default); wrap
+        the call in ``with Seq(runtime=3): ...`` to change that, or in
+        ``with Off(): ...`` to make it immediate. ``other_mob`` is never changed
+        or shown.
+
+        Parameters
+        ----------
+        other_mob
+            The Mob to turn into. Must be in the same Scene; it need not be
+            spawned (``add_to_scene=False`` is typical).
+        detach_history
+            True hands the screen to a new Mob, whose glyphs start as the ones
+            this number shows; keep the Mob returned. False keeps this one.
+            Defaults to ``None``, meaning True normally and False inside an
+            updater.
+        minimize_movement
+            Pair glyphs by distance instead of by order. Defaults to ``False``,
+            and has no effect where this Mob is kept.
+        strategy
+            ``"auto"``, ``"morph"`` or ``"dissolve"``, as for
+            :meth:`.Mob.become`. Defaults to ``"auto"``, and has no effect where
+            this Mob is kept.
+
+        Returns
+        -------
+        :class:`~.Mob`
+            The Mob now on screen: this one where it is kept, else a new one.
+
+        Raises
+        ------
+        :class:`~algan.errors.UnsupportedFeatureError`
+            If this Mob is to be kept and ``other_mob`` is not a DecimalNumber
+            of the same format: the same ``decimal_places``,
+            ``significant_figures`` and ``group_with_commas``.
+        """
+        keeps_this_mob = detach_history is False or (
+            detach_history is None and self.scene.timeline_manager.is_running_updater()
+        )
+        if (
+            not keeps_this_mob
+            or not isinstance(other_mob, Mob)
+            or other_mob.scene is not self.scene
+        ):
+            return super().become(
+                other_mob,
+                detach_history=detach_history,
+                minimize_movement=minimize_movement,
+                strategy=strategy,
+            )
+        formats = [
+            (
+                number.decimal_places if number.significant_figures is None else None,
+                number.significant_figures,
+                number.group_with_commas,
+            )
+            for number in (self, other_mob)
+            if isinstance(number, DecimalNumber)
+        ]
+        if len(formats) < 2 or formats[0] != formats[1]:
+            raise UnsupportedFeatureError(
+                "A DecimalNumber that keeps its identity (detach_history=False, or "
+                "a become() inside an updater) can only become another "
+                "DecimalNumber with the same decimal_places, significant_figures "
+                "and group_with_commas: its glyph slots are laid out for that "
+                f"format. Got {type(other_mob).__name__}. Outside an updater, "
+                "leave detach_history out and keep the Mob become() returns."
+            )
+        location, basis = other_mob.location, other_mob.basis
+        if self.significant_figures is None:
+            # The digits of either number sit where its own slots and font put
+            # them: match the size of a digit and the place of the units.
+            advance = [
+                number._digit_advance.norm(dim=-1, keepdim=True)
+                for number in (self, other_mob)
+            ]
+            basis = basis * (advance[1] / advance[0])
+            units = map_local_to_global_coords(
+                location, other_mob.basis, other_mob._rightmost_integer_location
+            )
+            location = units - map_local_to_global_coords(
+                torch.zeros_like(location), basis, self._rightmost_integer_location
+            )
+        colors = [number._drawn_color() for number in (self, other_mob)]
+        with Sync(animation_manager=self.animation_manager):
+            self.value = other_mob.value
+            self.set(location=location, basis=basis, opacity=other_mob.opacity)
+            if not torch.equal(*colors):
+                self.color = colors[1]
+        return self
+
+    def _drawn_color(self):
+        """The color of the digits. The number's own is a default never drawn."""
+        digits = next(
+            mob
+            for mob in self.get_descendants()
+            if isinstance(mob, BezierCircuitCubic) and mob.data_sub_inds is None
+        )
+        color = digits.grid.color[..., :1, :].clone()
+        color[..., -1] = 1  # The alpha says which glyph is drawn (_show_glyphs).
+        return color
 
     @property
     def value(self):

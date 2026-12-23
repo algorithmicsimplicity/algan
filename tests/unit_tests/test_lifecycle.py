@@ -279,3 +279,27 @@ def test_an_animated_function_before_a_spawn_in_the_same_block_warns():
             warnings.simplefilter("error", AnimatedBeforeSpawnWarning)
             other.spawn()
             slide(other)
+
+
+@pytest.mark.parametrize("enter", ["spawn", "fade"])
+def test_a_mob_despawned_while_fading_in_is_gone_at_once(enter):
+    """The fade went on adding to the zeros of a Mob that had left."""
+    with Scene() as scene:
+        square = Square()
+        if enter == "fade":
+            with Off():
+                square.opacity = 0.0
+                square.spawn()
+        with Lag(0.5):
+            if enter == "spawn":
+                square.spawn()
+            else:
+                square.opacity = 1.0
+            square.despawn(animate=False)
+        scene.wait(1)
+
+        # Before and after in one window, which is how a video is rendered.
+        scene.timeline_manager.set_state_to_times(torch.tensor([0.3, 0.6, 0.8, 1.2]))
+        opacity = square.opacity.flatten(1)
+        assert (opacity[0] > 0).all()
+        assert torch.count_nonzero(opacity[1:]) == 0

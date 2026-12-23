@@ -382,6 +382,12 @@ def cast_to_direction(name, x):
     """
     value = cast_to_tensor(x)
     if not isinstance(value, torch.Tensor) or value.shape[-1] != 3:
+        if hasattr(x, "get_center"):
+            raise AlganConfigurationError(
+                f"{name} must be a 3-D vector of shape (*, 3), and a "
+                f"{type(x).__name__} is not one. Pass its location, `mob.location`, "
+                "or the middle of its box, `mob.get_center()`."
+            )
         raise AlganConfigurationError(
             f"{name} must be a 3-D vector of shape (*, 3), such as RIGHT, "
             f"UP * 2 or [1, 0, 0]; got {x!r}"

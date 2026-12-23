@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 from mapbox_earcut import triangulate_float32 as earcut
-from scipy.spatial.transform import Rotation
 
 from ..constants import DOWN, OUT, PI, RIGHT, TAU, UP
 from ..utils.iterables import adjacent_pairs
@@ -262,9 +261,16 @@ def rotation_matrix(
     homogeneous: bool = False,
 ) -> np.ndarray:
     """Rotation in R^3 about a specified axis of rotation."""
-    inhomogeneous_rotation_matrix = Rotation.from_rotvec(
-        angle * normalize(axis)
-    ).as_matrix()
+    x, y, z = np.sin(angle / 2) * normalize(axis)
+    # A rotation about no axis is no rotation.
+    w = np.cos(angle / 2) if np.any(axis) else 1.0
+    inhomogeneous_rotation_matrix = np.array(
+        [
+            [x * x - y * y - z * z + w * w, 2 * (x * y - z * w), 2 * (x * z + y * w)],
+            [2 * (x * y + z * w), y * y - x * x - z * z + w * w, 2 * (y * z - x * w)],
+            [2 * (x * z - y * w), 2 * (y * z + x * w), z * z - x * x - y * y + w * w],
+        ]
+    )
     if not homogeneous:
         return inhomogeneous_rotation_matrix
     else:

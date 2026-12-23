@@ -3167,6 +3167,9 @@ class RenderLoopMixin:
         Reference geometry is excluded by construction rather than by a special
         case: a Mob built with ``add_to_scene=False`` never enters ``actors``,
         and that flag is exactly what marks a Mob as never intended to be shown.
+        One an updater built is marked where it is registered: the updater runs
+        once as it is added, and what it builds then (the ``Line`` of
+        ``line.become(Line(...))``) is a target to read.
 
         Each remaining clause is load-bearing. ``not actor.parents`` collapses a
         container and its children into one report (an unspawned ``Tex``
@@ -3180,6 +3183,7 @@ class RenderLoopMixin:
             actor
             for actor in self.actors
             if not actor.parents
+            and "_built_by_updater" not in actor.__dict__
             and not actor.is_spawned_in_subtree()
             and any(
                 hasattr(d, "get_render_primitives") for d in actor.get_descendants()

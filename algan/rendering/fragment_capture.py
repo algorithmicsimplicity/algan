@@ -142,5 +142,14 @@ def capture(coverage, merged, time_start, width, height) -> None:
         # Plain Python, built by the scene merge: which primitive each block of
         # surface ids came from, and the mesh key each mob stamped on it.
         "tri_obj_sources": merged.get("tri_obj_sources"),
+        # Which Mob drew each surface and each circuit: host tables the merge
+        # adds while an object-id registry is armed (see
+        # ``algan.rendering.pass_identity``), as the viewer's inspection arms one.
+        "tri_obj_source_ids": merged.get("tri_obj_source_ids"),
+        "circuit_source_ids": merged.get("circuit_source_ids"),
+        # A circuit's colour is a texture grid of its own, sampled in its plane.
+        "circuit_meta": host(merged.get("circuit_meta")),
+        "circuit_colors": host(_bank(merged.get("circuit_colors"))),
+        "circuit_border_colors": host(_bank(merged.get("circuit_border_colors"))),
     }
     pending["captures"].append(entry)

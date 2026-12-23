@@ -65,6 +65,7 @@ from algan.settings.video_settings import VideoSettings
 from algan.sound.audio_effect import AudioManager
 from algan.taichi_compat import is_compiler_func
 from algan.utils.file_utils import _decode_pil_image, get_image, resolve_asset_path
+from algan.utils.manim_names import missing_scene_attribute
 from algan.utils.python_utils import callable_signature
 
 logger = get_logger()
@@ -276,7 +277,14 @@ def _names_several_timestamps(at) -> bool:
     return hasattr(at, "__len__")
 
 
-class Scene(RenderLoopMixin):
+class _SceneType(type):
+    """Lets ``Scene.play`` say what Algan writes instead, as ``scene.play`` does."""
+
+    def __getattr__(cls, name):
+        raise AttributeError(missing_scene_attribute(cls.__name__, name))
+
+
+class Scene(RenderLoopMixin, metaclass=_SceneType):
     """The container that turns recorded animations into rendered video.
 
     A Scene owns its actor registry, camera, lights, timeline, animation
@@ -320,6 +328,9 @@ class Scene(RenderLoopMixin):
         glow additive. Defaults to False. See :meth:`~.Scene.set_premultiplied_over`
         for the required color settings and consumer interpretation.
     """
+
+    def __getattr__(self, name):
+        raise AttributeError(missing_scene_attribute(type(self).__name__, name))
 
     def __init__(
         self,
@@ -963,26 +974,51 @@ class Scene(RenderLoopMixin):
         """Register a Mob with this Scene so it takes part in rendering.
 
         Mob constructors call this for you; you only need it for a Mob built with
-        ``add_to_scene=False`` that you later decide to render.
+        ``add_to_scene=False`` that you later decide to render. The parts it is
+        made of, and anything attached to it, are registered with it.
 
         Parameters
         ----------
         actor
             The Mob to register. Ignored if the Scene is no longer accepting actors
-            (during a render).
+            (during a render), or if it is registered already.
 
         Returns
         -------
         :class:`~.Scene`
             This Scene, so calls can be chained.
         """
-        # A Mob built while frames materialize came from an updater being
-        # re-executed, not from authoring. Registering it would grow the actor
-        # list on every frame of the render and leave the Scene different
-        # afterwards from how the script wrote it.
+        if any(registered is actor for registered in self.actors):
+            return self
+        self._register_actor(actor)
+        # The render loop draws actors and never walks a hierarchy, so a Text
+        # registered without its glyphs draws nothing.
+        register_parts = getattr(actor, "_register_hierarchy_for_render", None)
+        if register_parts is not None and actor.children:
+            register_parts(actor)
+        return self
+
+    def _register_actor(self, actor):
+        """Register one Mob, and nothing below it.
+
+        A Mob built while frames materialize came from an updater being
+        re-executed, not from authoring. Registering it would grow the actor
+        list on every frame of the render and leave the Scene different
+        afterwards from how the script wrote it.
+        """
         if self.allow_new_actors and not self.timeline_manager.is_replaying():
             self.actors.append(actor)
-        return self
+            # A clone registers each part as its source was registered
+            # (Animatable.__deepcopy__), so the record has to follow a Mob that
+            # is registered after it was built. The parts a morph grows are:
+            # left marked unregistered, they were missing from the copy
+            # ``detach_history`` hands the recorded frames to, and vanished
+            # from every frame before the next ``become``.
+            actor._added_to_scene = True
+            if self.timeline_manager.is_running_updater():
+                # ``mob.become(Line(...))`` in an updater: built to be read, not
+                # shown, so never spawning it is no mistake.
+                actor.__dict__["_built_by_updater"] = True
 
     @active_scene_method
     def add_effect(self, effect):
@@ -2217,6 +2253,8 @@ class Scene(RenderLoopMixin):
             ``h264_nvenc`` encoder; set the ``ALGAN_VIDEO_ENCODER``
             environment variable to ``software`` or ``nvenc`` to pin that
             choice (see :doc:`/advanced_user_tutorials/saving_videos_and_images`).
+            Naming an HEVC, AV1 or VP9 codec encodes 4:2:0, which is what players
+            decode; pass ``"-pix_fmt"`` in ``ffmpeg_params`` for another format.
             A transparent background picks from the container instead:
             lossless ``png`` for ``.mov`` (also ``.mkv``, ``.avi``), and
             ``libvpx-vp9`` for ``.webm``, whose alpha rides in a 4:2:0 chroma

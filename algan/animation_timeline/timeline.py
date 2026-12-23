@@ -36,6 +36,12 @@ import weakref
 import numpy as np
 import torch
 
+from algan.animation_timeline.carried_rows import (
+    BlockEdits,
+    CarriedRows,
+    CarriedSpan,
+    follow_replaced_rows,
+)
 from algan.environment import env_flag, env_str
 from algan.errors import (
     DivergentReplayWarning,
@@ -251,10 +257,10 @@ def _opt_disabled(name):
     timeslice,lazyzeros,compactstate,rowdedup,clonememo,collate,gridnormals,
     gridcross,gridsoup,audiomix,audioprobe,staticbg,margindecay,strokesheets,
     strokepixels,solobands,packedfragsort,binfragsort,fusedbinkeys,hostbackoff,
-    writerrepeats,writerview,unrecordedset,rendergc,arenareuse,tilesync,loopsync,
-    bgupload,exactfills,glossfuse,adaptivepool,acceldedup,densepricing disables individual
-    optimizations (read once, first use). Two more, optixshadow and
-    optixgather, keep one half of the OptiX side path
+    writerrepeats,writerview,unrecordedset,clonedattrs,unchangedbasis,rendergc,
+    arenareuse,tilesync,loopsync,bgupload,exactfills,glossfuse,adaptivepool,
+    acceldedup,densepricing disables individual optimizations (read once, first
+    use). Two more, optixshadow and optixgather, keep one half of the OptiX side path
     (SETTINGS.raytracing.experimental.optix) on the software walk.
     ``benchmarks/_prep_timeslice_ab.py`` and its s05 companion A/B
     timeslice/lazyzeros through this; ``benchmarks/_query_rowdedup_parity.py``
@@ -569,7 +575,7 @@ class EditRecord:
     extended over an earlier-executed animation still running on its rows: the
     values the edit wrote, which replay re-applies on top of that animation
     from the edit's own end, in execution order (see
-    :meth:`AnimationTimeline._plain_write_value`). Without it nothing re-applied
+    :meth:`AnimationTimeline._take_plain_write_values`). Without it nothing re-applied
     such an edit while the window was open, so the earlier animation's replay
     overwrote it until it finished -- hiding glyphs mid-entrance only took
     effect once the entrance was over.
@@ -1102,6 +1108,27 @@ def _initial_buffer_rows(channels, requested):
     return max(2, min(int(requested), _INITIAL_RESERVATION_BYTES // row_bytes))
 
 
+_COUNT_WITH_A_DECIMAL_NUMBER = (
+    "Updaters can set any animatable attribute (location, color, opacity, ...) "
+    "but not restructure a Mob. For a value that counts up, use Algan's "
+    "DecimalNumber, whose digits animate without rebuilding geometry, with room "
+    "for the largest value it will show:\n\n"
+    "    display = DecimalNumber(0.0, integer_places=2).spawn()\n"
+    "    display.add_updater(lambda m, t: m.set_value(10 * t))\n"
+)
+
+
+def _reshaped_during_render(mob, needs, advice=_COUNT_WITH_A_DECIMAL_NUMBER):
+    """The error for an updater that restructures a Mob while frames render."""
+    name = type(mob).__name__
+    subject = "A Mob" if name == "Mob" else f"A {name}"
+    return UnsupportedFeatureError(
+        f"{subject} tried to rebuild its own geometry from inside an updater, "
+        f"{needs} is fixed when the scene is authored, so a Mob cannot reshape "
+        f"itself while frames are being rendered.\n\n{advice}"
+    )
+
+
 class _ReplayUpdaterOneFrameAtATime(BaseException):
     """Abandons a batched updater call that began building a Mob.
 
@@ -1170,6 +1197,8 @@ class AttributeTimeline:
         self._query_cache = {}
         self.mob_id_to_inds = {}
         self.mob_id_to_ranges = {}
+        # mob id -> the CarriedRows of its latest split, while they are its rows.
+        self.carried = {}
         # Bumped whenever a Mob's rows are handed over, dropped or re-allocated
         # -- every change to ``mob_id_to_inds`` except a new Mob's first rows --
         # so a cache of which rows belong to which Mobs can tell it still holds
@@ -1585,6 +1614,19 @@ class AttributeTimeline:
         self._invalidate_endpoint_values()
         bump_structure_version()
 
+    def carry_to_new_rows(self, mob_id):
+        """Have an animation carried over a split reach the rows ``mob_id`` has now.
+
+        For the re-sampling of a Mob right after a split, whose rows have no
+        history but that (see :mod:`~algan.animation_timeline.carried_rows`).
+        """
+        carried = self.carried.get(mob_id)
+        if carried is not None and self._replay_row_floor is None:
+            rows = self.mob_id_to_inds[mob_id]
+            bump_recording_rewrite_version()
+            carried.moved_to(rows, self.current_state[:, rows])
+            self.invalidate_prepared_queries()
+
     def drop_mob(self, mob_id):
         """Forget ``mob_id``'s rows and cached ranges."""
         self.mob_id_to_inds.pop(mob_id, None)
@@ -1631,21 +1673,10 @@ class AttributeTimeline:
                 # batch's window was materialized against the rows it had, so
                 # there is nowhere for the new ones to live and no way for this
                 # frame to draw them.
-                name = type(mob).__name__
-                subject = "A Mob" if name == "Mob" else f"A {name}"
-                raise UnsupportedFeatureError(
-                    f"{subject} tried to rebuild its own geometry from inside "
-                    f"an updater, which needs a different number of "
-                    f"'{self.attr_name}' timeline rows than it owns. Row layout "
-                    f"is fixed when the scene is authored, so a Mob cannot "
-                    f"reshape itself while frames are being rendered.\n\n"
-                    f"Updaters can set any animatable attribute (location, "
-                    f"color, opacity, ...) but not restructure a Mob. For a "
-                    f"value that counts up, use Algan's DecimalNumber, whose "
-                    f"digits animate without rebuilding geometry, with room "
-                    f"for the largest value it will show:\n\n"
-                    f"    display = DecimalNumber(0.0, integer_places=2).spawn()\n"
-                    f"    display.add_updater(lambda m, t: m.set_value(10 * t))\n"
+                raise _reshaped_during_render(
+                    mob,
+                    f"which needs a different number of '{self.attr_name}' "
+                    "timeline rows than it owns. Row layout",
                 )
 
         self.invalidate_prepared_queries(retain_edit_prefix=True)
@@ -1695,6 +1726,8 @@ class AttributeTimeline:
         # conversions) on the first ranges_for() query.
         self.mob_id_to_ranges[mob_id] = RowRanges([(self.pointer, new_pointer)])
         self.pointer = new_pointer
+        if replacing_rows:
+            self.carry_to_new_rows(mob_id)
         if replacing_rows or (
             mob_id in self.mob_id_to_starts or mob_id in self.mob_id_to_ends
         ):
@@ -2148,12 +2181,13 @@ class AttributeTimeline:
         return self
 
     def reapply_lifespan_mask(self, times):
-        """Zero the rows of Mobs outside their lifespan, after updaters ran.
+        """Zero the rows of Mobs outside their lifespan, after replay wrote them.
 
-        :meth:`rematerialize_state_at_times` masks the base state, but an updater
-        that writes this attribute (``opacity``) then overwrites the zeros, so a
-        despawned Mob would stay visible. The mask is 0 or 1, so applying it
-        again leaves every row inside its lifespan exactly as the updater left it.
+        :meth:`rematerialize_state_at_times` masks the base state, but a replayed
+        animation or an updater that writes this attribute (``opacity``) then
+        writes over the zeros, so a despawned Mob would stay visible. The mask is
+        0 or 1, so applying it again leaves every row inside its lifespan exactly
+        as it was left.
         """
         if not self.record_end_points or self.active_state is self.current_state:
             return
@@ -2169,6 +2203,22 @@ class AttributeTimeline:
             endpoint = self._end_points[:, : self.active_state.shape[1]]
         mask = ((endpoint[..., 0] <= t) & (t < endpoint[..., 1])).unsqueeze(-1)
         self.active_state *= mask.to(self.active_state.device)
+
+    def show_past_lifespan(self, times, rows, start, end):
+        """Undo the lifespan mask of ``rows`` for the frames in ``[start, end)``.
+
+        For an animation of a Mob that has despawned but whose rows are still
+        read, which adds its change to what they would hold.
+        """
+        if not self.record_end_points or self.active_state is self.current_state:
+            return
+        frames = ((start <= times) & (times < end)).nonzero().view(-1)
+        if frames.numel() == 0:
+            return
+        times = times[frames]
+        self.set_active_time_inds(frames.view(-1, 1))
+        self.modify(rows, _query_row_states(times, self._prepared_queries(times), rows))
+        self.set_active_time_inds(slice(None, None, None))
 
     def set_active_time_inds(self, time_inds):
         self.active_time_inds = time_inds
@@ -2446,6 +2496,10 @@ class FunctionApplicationEvent:
         #: absolute assignment was turned into (``Mob._note_absolute_target``),
         #: else ``None``. Read only when an updater's removal re-bases the event.
         self.absolute_target = None
+        # (attribute name, rows) this function reads that are not its Mob's own:
+        # an earlier animation still writing them has to run first, for as long
+        # as this does. Only :func:`follow_replaced_rows` has any.
+        self.reads = ()
         # Values a write inside this function's body decided at authoring
         # time and its replay must reuse, keyed by (key, number of edits
         # recorded before it). See AnimationTimeline.keep_for_replay.
@@ -2871,13 +2925,11 @@ class AnimationTimeline:
         # still render.
         self._edits_in_order = []
         self._edit_order_dirty = False
+        # The edits of the open block, once something in it splits a Mob's rows.
+        self._block_edits = None
         # Every UpdaterSpan end_updater closed, in order, so a failed block's
         # removals can be reopened (roll_back_recording).
         self._updater_end_log = []
-        # Whether any edit was ever inserted out of execution order (a
-        # migration, see register_migrated_edit): per-attribute edit lists are
-        # then no longer sorted by seq past that point.
-        self._edit_order_dirty_ever = False
         # A resolved prefix is immutable once all contexts containing it have
         # exited: later edits depend on its per-row ends, but can never change
         # an earlier edit's replay window.  Reusing this checkpoint turns a
@@ -2932,6 +2984,9 @@ class AnimationTimeline:
         self._replay_depth = 0
         self._replay_born_mob_ids = set()
         self._updater_history_clones = {}
+        # The (replacement id, clone id) pairs among them that come from
+        # register_updater_successor: those two can differ in class and parts.
+        self._updater_successors = set()
         # Bumped whenever register_updater_history_split actually adds an
         # entry; invalidates every UpdaterEvent's _known_clone_ids memo.
         self._updater_clone_version = 0
@@ -3113,6 +3168,40 @@ class AnimationTimeline:
             registered_ids.update(ids)
         return registered_ids
 
+    def register_updater_successor(self, replaced, replacement, history=()):
+        """Have updaters find ``replaced`` where ``replacement`` now is, in the
+        frames before ``become`` put it there.
+
+        The script rebinds its variable to what ``become`` returned
+        (``dot = dot.become(...)``), and the Mob takes its predecessor's place
+        in a Group, so an updater that reads either reaches the new Mob on every
+        frame, those before the morph included. ``history`` is the predecessor
+        itself, when it was not detached from its history but despawned.
+        """
+        clones = [
+            clone
+            for original, clone in self._updater_history_clones.get(replaced.id, ())
+            if original is replaced
+        ]
+        clones.extend(history)
+        if not clones:
+            return
+        entries = self._updater_history_clones.setdefault(replacement.id, [])
+        for clone in clones:
+            entries.append((replacement, clone))
+            self._updater_successors.add((replacement.id, clone.id))
+        self._updater_clone_version += 1
+        successor_ids = None
+        for event in self.function_timeline.updaters:
+            if replaced.id not in event.dependency_mob_ids:
+                continue
+            if successor_ids is None:
+                successor_ids = self._collect_mob_ids((replacement,))
+            event.dependency_mob_ids.update(successor_ids)
+            if replaced.id in event.recursive_dependency_mob_ids:
+                event.recursive_dependency_mob_ids.update(successor_ids)
+            self._register_known_history_clones(event, successor_ids)
+
     def register_updater_history_split(self, descendant_map):
         """Teach persistent updaters about rows handed to historical clones."""
         changed = False
@@ -3163,17 +3252,19 @@ class AnimationTimeline:
             return
         timeline = self.attr_to_timeline[attr]
         if self._replay_depth > 0 and mob.id not in timeline.mob_id_to_inds:
-            self._replay_updater_building_mobs_one_frame_at_a_time()
+            self.replay_running_call_one_frame_at_a_time()
             # Built by an updater re-executed to materialize frames; rolled
             # back when the replay ends.
             self.note_replay_born_mob(mob.id)
         timeline.add(mob, value)
         return
 
-    def _replay_updater_building_mobs_one_frame_at_a_time(self):
-        """Have the updater running now replayed once per frame: it builds Mobs.
+    def replay_running_call_one_frame_at_a_time(self):
+        """Have the updater call running now made once per frame instead.
 
-        A Mob built while frames are replayed holds one pose -- its rows lie
+        For a call that needs something only one frame at a time can give: it
+        builds a Mob, or hands a position to Manim, whose geometry has no frame
+        axis. A Mob built while frames are replayed holds one pose -- its rows lie
         outside the batch's window and have no frame axis -- so an updater that
         builds one from per-frame values, as ``Line(a.get_center(),
         b.get_center())``, gave it the batch's last frame on every frame, and
@@ -3252,6 +3343,89 @@ class AnimationTimeline:
         self.function_timeline.add(event)
         self.last_recorded_event = event
         return kwargs
+
+    def carry_unfinished(self, mob, replaced, start, sources=()):
+        """Keep animations unfinished at a split running on the rows since.
+
+        ``replaced`` lists ``(owner, attribute name, rows)``: the rows each Mob
+        under ``mob`` had, which had its present values when ``start``, a
+        :class:`TimelineEvent`, was now. ``sources`` are the ids of the Mobs those
+        rows still belong to, if any do. See
+        :mod:`~algan.animation_timeline.carried_rows`.
+        """
+        for owner, attr, _ in replaced:
+            self.attr_to_timeline[attr].carried.pop(owner.id, None)
+        context = mob.animation_manager.context
+        contexts = []
+        while context.prev_context is not None:
+            contexts.append(context)
+            context = context.prev_context
+        if not contexts:
+            # Only a block runs things at once.
+            self._block_edits = None
+            return
+        if self._block_edits is None or self._block_edits.block is not contexts[-1]:
+            self._block_edits = BlockEdits(contexts[-1])
+        self._block_edits.note(self._edits_in_order, self.attr_to_timeline)
+        times = {}
+        moving = {}
+        for owner, attr, rows in replaced:
+            if attr in self._segment_window_attrs:
+                continue
+            unfinished = self._block_edits.unfinished(attr, rows, contexts, start._time)
+            if unfinished:
+                times.update((id(time), time) for time in unfinished)
+                moving.setdefault(owner.id, set()).add(attr)
+        if not moving:
+            return
+        span = CarriedSpan(start, tuple(times.values()))
+        carried = []
+        # Location first: it says which rows stand for which.
+        for owner, attr, rows in sorted(replaced, key=lambda r: r[1] != "location"):
+            if owner.id not in moving:
+                continue
+            attribute = self.attr_to_timeline[attr]
+            location = self.attr_to_timeline["location"].carried.get(owner.id)
+            if attr != "location" and (
+                attr not in moving[owner.id] or location is None
+            ):
+                continue
+            attribute.carried[owner.id] = entry = CarriedRows(
+                attr,
+                rows,
+                attribute.get(rows),
+                location if attr != "location" else None,
+            )
+            carried.append((owner, entry))
+            for source in sources:
+                written = attribute.carried.get(source)
+                if written is not None and written is not entry:
+                    written.readers.append(entry)
+        if not carried:
+            return
+        event = FunctionApplicationEvent(
+            follow_replaced_rows,
+            mob,
+            {},
+            {"carried": tuple(entry for _, entry in carried)},
+            lambda x: x,
+            span,
+        )
+        event.seq = self._edit_seq
+        event.reads = tuple((entry.attr, entry.old_rows) for _, entry in carried)
+        self.function_timeline.add(event)
+        previous = self.set_active_edit_event(event)
+        try:
+            for owner, entry in carried:
+                attribute = self.attr_to_timeline[entry.attr]
+                rows = attribute.mob_id_to_inds[owner.id]
+                self.modify_attribute_and_record(
+                    entry.attr, owner.id, False, rows, attribute.get(rows), span
+                )
+                entry.event = event
+                entry.edit = event.recorded_edit_records[-1]
+        finally:
+            self.set_active_edit_event(previous)
 
     def record_updater(self, function, caller, args, kwargs, animation_context):
         """Register an updater starting at the context's current time and
@@ -3336,6 +3510,7 @@ class AnimationTimeline:
                         del edits[k]
                         break
         del self._edits_in_order[edit_count:]
+        self._block_edits = None
         self._edit_seq = edit_seq
         for event in functions.function_applications[function_count:]:
             bucket = functions._by_caller.get(id(event.caller))
@@ -3440,7 +3615,7 @@ class AnimationTimeline:
             rows = involved.get(attr_name)
             if rows is None or not bool(torch.isin(edit.indexes.view(-1), rows).any()):
                 continue
-            if event is None or event.time.start < removal_time - 1e-9:
+            if event is None or event.reads or event.time.start < removal_time - 1e-9:
                 rebase = False
                 break
             events.append(event)
@@ -3572,7 +3747,6 @@ class AnimationTimeline:
         # Edits were inserted and earlier pre-values rewritten: what was
         # prepared or resolved from the log no longer describes it.
         self._edit_order_dirty = True
-        self._edit_order_dirty_ever = True
         self._resolved_prefix_count = 0
         self._resolved_prefix_seq = -1
         self._resolved_row_ends = {}
@@ -3662,29 +3836,6 @@ class AnimationTimeline:
             event.recorded_edit_records.append(edit)
         self._replay_windows_resolved = False
         return self
-
-    def register_migrated_edit(
-        self, attr_name, attr_timeline, source_edit, migrated_edit
-    ):
-        """Register an edit created by a historical-topology migration.
-
-        Surface resolution changes can split an already-recorded edit and add
-        a replacement carrying the same execution sequence.  That is the only
-        path that inserts into (rather than appends to) global edit order, so
-        it marks the order dirty and invalidates a resolved checkpoint only
-        when the changed source lies inside that checkpoint.
-        """
-        bump_recording_rewrite_version()
-        attr_timeline.edits.append(migrated_edit)
-        self._edits_in_order.append((migrated_edit.seq, attr_name, migrated_edit))
-        self._edit_order_dirty = True
-        self._edit_order_dirty_ever = True
-        if source_edit.seq <= self._resolved_prefix_seq:
-            self._resolved_prefix_count = 0
-            self._resolved_prefix_seq = -1
-            self._resolved_row_ends = {}
-            self._row_ends_capacity = {}
-        self._replay_windows_resolved = False
 
     def replay_inds(self, attr_name, mob_id, include_descendants, consume=False):
         """Return the next recorded row set while replaying one function."""
@@ -3925,7 +4076,7 @@ class AnimationTimeline:
         while replays and replays[-1][0] > self._resolved_prefix_seq:
             replays.pop()
         self._plain_write_window_cache = None
-        edit_positions = {}
+        overtaken = []
         while i < len(all_edits):
             # Edits recorded by one function application are consecutive in
             # execution order; group them so they share one window.
@@ -3944,6 +4095,9 @@ class AnimationTimeline:
                 rows = e.indexes.view(-1)
                 if rows.numel():
                     end = max(end, row_ends[attr][rows].max().item())
+            if event is not None:
+                for attr, rows in event.reads:
+                    end = max(end, row_ends[attr][rows].max().item())
             for _, attr, e in group:
                 e.replay_end = end
                 row_ends[attr][e.indexes.view(-1)] = end
@@ -3953,12 +4107,10 @@ class AnimationTimeline:
                 # rows at that animation's pre-values until the window closes,
                 # and its replay writes over them, so the write has to be
                 # re-applied on top -- or it only shows once the animation ends.
-                for seq, attr, e in group:
+                for position, (seq, attr, e) in enumerate(group, i):
                     e.replay_value = None
                     if end > e.time.end and e.indexes.numel():
-                        e.replay_value = self._plain_write_value(
-                            attr, e, edit_positions
-                        )
+                        overtaken.append((position, attr, e))
                         replays.append((seq, attr, e))
             if event is not None:
                 event.replay_end = end
@@ -3970,60 +4122,69 @@ class AnimationTimeline:
                 elif touched_slot is None or slot < touched_slot:
                     touched_slot = slot
             i = j
+        self._take_plain_write_values(overtaken)
 
         self.function_timeline.invalidate_window_cache(touched_slot)
         self._resolved_prefix_count = len(all_edits)
         self._resolved_prefix_seq = all_edits[-1][0] if all_edits else -1
         self._resolved_row_ends = row_ends
 
-    def _plain_write_value(self, attr, edit, positions):
-        """The values ``edit`` left in its rows, ``[1, R, D]``.
+    def _take_plain_write_values(self, writes):
+        """Set ``replay_value``, ``[1, R, D]``, on each of ``writes``.
 
-        An edit stores only what its rows held before it. What it left behind
-        is what the next edit of each row found there -- that edit's
+        ``writes`` are ``(position, attr, edit)``, by position in the execution
+        order. An edit stores only what its rows held before it. What it left
+        behind is what the next edit of each row found there -- that edit's
         pre-values -- or, for a row nothing wrote afterwards, the row's
-        authoring state. ``positions`` caches each attribute's edit positions
-        for the duration of one resolve.
+        authoring state. So one walk back from the end of the recording, holding
+        what each row's next edit found in it, answers for all of the writes;
+        looking ahead from each in turn made a resolve quadratic in how many
+        rows are written once each while an animation of them runs (4 s for 800
+        glyphs recolored one by one).
         """
-        timeline = self.attr_to_timeline[attr]
-        edits = timeline.edits
-        index = positions.get(attr)
-        if index is None:
-            index = positions[attr] = {id(e): k for k, e in enumerate(edits)}
-        rows = edit.indexes.view(-1).to(torch.long)
-        state = timeline.current_state
-        value = state[0, rows.to(state.device)].clone()
-        start = index.get(id(edit))
-        if start is None:
-            return value.unsqueeze(0)
-        sorted_rows, order = rows.sort()
-        count = sorted_rows.numel()
-        # The seq of the edit each row's value was taken from; a migrated edit
-        # is appended out of order, so a later-listed one can still be earlier.
-        taken = torch.full((count,), math.inf, dtype=torch.float64)
-        for later in edits[start + 1 :]:
-            if later.seq <= edit.seq:
-                continue
-            later_rows = later.indexes.view(-1).to(sorted_rows.device, torch.long)
-            if later_rows.numel() == 0:
-                continue
-            where = torch.searchsorted(sorted_rows, later_rows).clamp_(max=count - 1)
-            match = sorted_rows[where] == later_rows
-            if not bool(match.any()):
-                continue
-            ours = order[where[match]]
-            earlier = taken[ours] > later.seq
-            if not bool(earlier.any()):
-                continue
-            ours = ours[earlier]
-            source = match.nonzero().view(-1)[earlier]
-            value[ours.to(value.device)] = later.values.reshape(-1, value.shape[-1])[
-                source.to(later.values.device)
-            ].to(value)
-            taken[ours] = later.seq
-            if not self._edit_order_dirty_ever and bool(torch.isfinite(taken).all()):
-                break
-        return value.unsqueeze(0)
+        if not writes:
+            return
+        by_attr = {}
+        for _, attr, edit in writes:
+            by_attr.setdefault(attr, []).append(edit.indexes.view(-1))
+        # Per attribute: where each buffer row's value is held (-1 for a row
+        # none of the writes touch), and the values.
+        held = {}
+        for attr, indexes in by_attr.items():
+            state = self.attr_to_timeline[attr].current_state
+            rows = torch.unique(torch.cat(indexes).to(torch.long))
+            slots = torch.full((state.shape[1],), -1, device=rows.device)
+            slots[rows] = torch.arange(rows.numel(), device=rows.device)
+            held[attr] = slots, state[0, rows.to(state.device)].clone()
+
+        edits = self._edits_in_order
+        pending = {id(edit) for _, _, edit in writes}
+        first = writes[0][0]
+        end = len(edits)
+        while end > first:
+            # A migrated edit shares the seq of the one it was split from:
+            # neither comes after the other, and the first listed is found first.
+            start = end - 1
+            while start > first and edits[start - 1][0] == edits[start][0]:
+                start -= 1
+            for _, attr, edit in edits[start:end]:
+                if id(edit) in pending:
+                    slots, values = held[attr]
+                    rows = slots[edit.indexes.view(-1).to(slots.device, torch.long)]
+                    edit.replay_value = values[rows.to(values.device)].unsqueeze(0)
+            for _, attr, edit in reversed(edits[start:end]):
+                if attr not in held or edit.indexes.numel() == 0:
+                    continue
+                slots, values = held[attr]
+                rows = slots[edit.indexes.view(-1).to(slots.device, torch.long)]
+                found = edit.values.reshape(-1, values.shape[-1])
+                kept = (rows >= 0).nonzero().view(-1)
+                if kept.numel() < rows.numel():
+                    if kept.numel() == 0:
+                        continue
+                    rows, found = rows[kept], found[kept.to(found.device)]
+                values[rows.to(values.device)] = found.to(values)
+            end = start
 
     def _plain_writes_for_times(self, times):
         """The plain writes (:attr:`EditRecord.replay_value`) active at ``times``.
@@ -4734,17 +4895,8 @@ class AnimationTimeline:
                     # or navigate a Group. Present the historical incarnation
                     # through those same Python references while reading them.
                     # Updaters have already run with their own historical views.
-                    saved = [
-                        (original, original.__dict__, clone.__dict__.copy())
-                        for original, clone in replacements
-                    ]
-                    try:
-                        for original, _, historical in saved:
-                            object.__setattr__(original, "__dict__", historical)
+                    with self._presenting_history(replacements):
                         chunks.append(trail._point_source.points(chunk.numel()))
-                    finally:
-                        for original, current, _ in saved:
-                            object.__setattr__(original, "__dict__", current)
                 points = torch.cat(chunks)
                 trail._trace_points = points[inverse.to(points.device)]
         except BaseException:
@@ -4752,6 +4904,45 @@ class AnimationTimeline:
             raise
         finally:
             self._sampling_traced_paths = False
+
+    @contextlib.contextmanager
+    def _presenting_history(self, replacements):
+        """Have each ``(original, clone)``'s original be its historical clone
+        for the duration, for code that holds a reference to the original.
+        """
+        if not replacements:
+            yield
+            return
+        saved = [(original, original.__dict__) for original, _ in replacements]
+        views = [(original, clone, clone.__dict__) for original, clone in replacements]
+        classes = []
+        # A successor has other parts than what it replaced, so lists of a
+        # Group's descendants made with one do not hold for the other.
+        successors = [
+            original
+            for original, clone in replacements
+            if (original.id, clone.id) in self._updater_successors
+        ]
+        try:
+            for original, clone, historical in views:
+                object.__setattr__(original, "__dict__", historical)
+                if type(original) is not type(clone):
+                    own_class = type(original)
+                    # Refused between classes of different __slots__, which no
+                    # Mob has; the attributes alone are then the best there is.
+                    with contextlib.suppress(TypeError):
+                        object.__setattr__(original, "__class__", type(clone))
+                        classes.append((original, own_class))
+            for original in successors:
+                bump_hierarchy_version(original)
+            yield
+        finally:
+            for original, own_class in classes:
+                object.__setattr__(original, "__class__", own_class)
+            for original, current in saved:
+                object.__setattr__(original, "__dict__", current)
+            for original in successors:
+                bump_hierarchy_version(original)
 
     def _trace_sample_windows(self, times, batch_size):
         # detach_history (including become) moves old rows to hidden clones.
@@ -4840,6 +5031,31 @@ class AnimationTimeline:
         if self._replay_depth > 0:
             self._replay_born_mob_ids.add(mob_id)
 
+    def is_replayed_over(self, mob):
+        """Whether frames are being replayed onto ``mob`` as the script left it.
+
+        False outside a replay, and for a Mob the replay itself built, which can
+        still be given any shape: nothing on screen depends on it.
+        """
+        return self._replay_depth > 0 and mob.id not in self._replay_born_mob_ids
+
+    def refuse_new_parts(self, mob, count):
+        """Raise if ``mob`` would be given ``count`` more parts during a replay.
+
+        The batch's list of what to draw was made before the updater ran, so the
+        parts would not be drawn, and their rows go when the replay ends while
+        ``mob`` keeps them as children: the next batch then failed on a part
+        that "owns no rows".
+        """
+        if self.is_replayed_over(mob):
+            parts = "part" if count == 1 else "parts"
+            raise _reshaped_during_render(
+                mob,
+                f"which needs {count} more {parts} than it has. The number of parts",
+                "It can have parts to spare, though: spawn it with the most it "
+                "will need, and the updater can turn it into something with fewer.",
+            )
+
     def _discard_replay_born_mobs(self):
         """Release the rows of Mobs an updater built during this replay.
 
@@ -4899,6 +5115,8 @@ class AnimationTimeline:
             for function in functions:
                 for attr_name, _, _, inds in function.recorded_edits:
                     replay_rows.setdefault(attr_name, []).append(inds.view(-1))
+                for attr_name, inds in function.reads:
+                    replay_rows.setdefault(attr_name, []).append(inds)
             for _, attr_name, edit, _ in plain_writes:
                 replay_rows.setdefault(attr_name, []).append(edit.indexes.view(-1))
         for attr_name, timeline in self.attr_to_timeline.items():
@@ -4910,6 +5128,11 @@ class AnimationTimeline:
                 extra_rows=extra_rows,
                 exclude_rows=exclude_rows.get(attr_name),
             )
+        for function in functions:
+            for attr_name, inds in function.reads:
+                self.attr_to_timeline[attr_name].show_past_lifespan(
+                    times, inds, function.time.start, _replay_window_end(function)
+                )
 
         # Replay windows located on the host (see _SortedFrameTimes); None
         # keeps the tensor path, as do still batches replayed frame by frame
@@ -4998,6 +5221,12 @@ class AnimationTimeline:
                     self._active_replay_event = previous_event
                     self._active_replay_edit_index = previous_edit_index
 
+        if functions or plain_writes:
+            # A fade still running when its Mob was despawned adds its change to
+            # the zeros the state was given there.
+            for timeline in self.attr_to_timeline.values():
+                timeline.reapply_lifespan_mask(times)
+
         for f in updaters:
             active_time_inds = (
                 (f.time.start <= times) & (times < f.time.end)
@@ -5038,7 +5267,7 @@ class AnimationTimeline:
                     self._replay_updater(f, signature, group_time_inds, times)
                 except _ReplayUpdaterOneFrameAtATime:
                     # It began building a Mob; see
-                    # _replay_updater_building_mobs_one_frame_at_a_time.
+                    # replay_running_call_one_frame_at_a_time.
                     for frame in group_time_inds.split(1):
                         self._replay_updater(f, signature, frame, times)
 
@@ -5065,7 +5294,10 @@ class AnimationTimeline:
         previous_trace = self.begin_updater_dependency_trace(f)
         self._updater_call_write_count = AttributeTimeline.write_count
         try:
-            f.function(caller, elapsed.view(-1, 1, 1), *args, **kwargs)
+            # The arguments are historical already; what the function reaches
+            # through a variable, a bound method or a Group is made so here.
+            with self._presenting_history(signature):
+                f.function(caller, elapsed.view(-1, 1, 1), *args, **kwargs)
         except Exception as exc:
             _annotate_updater_error(exc, f)
             raise

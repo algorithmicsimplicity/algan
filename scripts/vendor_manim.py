@@ -695,6 +695,67 @@ def apply_targeted_patches(text: str, module: str) -> str:
             "        return  # type: ignore[return-value]\n",
         )
 
+    elif module == "mobject.graph":
+        # networkx is a tenth of `import algan`, and only a graph needs it.
+        cut("import networkx as nx\n", "")
+        cut(
+            "import numpy as np\n",
+            "import numpy as np\n\nfrom .._compat import LazyModule\n",
+        )
+        cut(
+            "if TYPE_CHECKING:\n",
+            "if TYPE_CHECKING:\n    import networkx as nx\n\n",
+        )
+        cut(
+            "    NxGraph: TypeAlias = nx.classes.graph.Graph | nx.classes.digraph.DiGraph\n",
+            "    NxGraph: TypeAlias = nx.classes.graph.Graph | nx.classes.digraph.DiGraph\n"
+            "else:\n"
+            '    nx = LazyModule("networkx")\n',
+        )
+        # The table of layouts looked each one up as the module was imported.
+        for layout in (
+            "circular",
+            "kamada_kawai",
+            "planar",
+            "shell",
+            "spectral",
+            "spiral",
+            "spring",
+        ):
+            cut(
+                f"cast(LayoutFunction, nx.layout.{layout}_layout)",
+                f'_networkx_layout("{layout}_layout")',
+            )
+        cut(
+            "_layouts: dict[LayoutName, LayoutFunction] = {\n",
+            "def _networkx_layout(name: str) -> LayoutFunction:\n"
+            '    """The layout networkx has under ``name``, looked up when it is used."""\n'
+            "    return lambda graph, **kwargs: getattr(nx.layout, name)(graph, **kwargs)\n"
+            "\n"
+            "\n"
+            "_layouts: dict[LayoutName, LayoutFunction] = {\n",
+        )
+
+    elif module == "utils.space_ops":
+        # One call, for which every `import algan` loaded scipy.spatial. The
+        # arithmetic is SciPy's own: through the quaternion of the rotation.
+        cut("from scipy.spatial.transform import Rotation\n", "")
+        cut(
+            "    inhomogeneous_rotation_matrix = Rotation.from_rotvec(\n"
+            "        angle * normalize(axis)\n"
+            "    ).as_matrix()\n",
+            "    x, y, z = np.sin(angle / 2) * normalize(axis)\n"
+            "    # A rotation about no axis is no rotation.\n"
+            "    w = np.cos(angle / 2) if np.any(axis) else 1.0\n"
+            "    inhomogeneous_rotation_matrix = np.array(\n"
+            "        [\n"
+            "            [x * x - y * y - z * z + w * w, 2 * (x * y - z * w), 2 * (x * z + y * w)],\n"
+            "            [2 * (x * y + z * w), y * y - x * x - z * z + w * w, 2 * (y * z - x * w)],\n"
+            "            [2 * (x * z - y * w), 2 * (y * z + x * w), z * z - x * x - y * y + w * w],\n"
+            "        ]\n"
+            "    )\n",
+        )
+
     elif module == "mobject.types.vectorized_mobject":
         cut(
             "    def _assert_valid_submobjects(self, submobjects: Iterable[VMobject]) -> Self:\n"
@@ -786,6 +847,8 @@ vendoring script rewrites every use to come through here:
 ``trapezoid``
     ``np.trapezoid`` is NumPy 2.0's spelling of ``np.trapz``.
 
+``LazyModule`` stands for a dependency that is imported when it is first used.
+
 ``TypeAlias`` and ``zip_strict`` are re-exported unchanged and need no
 fallback at all: both are 3.10, which is the floor. They stay in ``__all__``
 because the rewriter routes every use of either through this module, and a
@@ -795,18 +858,17 @@ conditional on the floor.
 
 from __future__ import annotations
 
+import importlib
 import sys
-from typing import TypeAlias
+from typing import Any, TypeAlias
 
 import numpy as np
 
-__all__ = ["Self", "TypeAlias", "trapezoid", "zip_strict"]
+__all__ = ["LazyModule", "Self", "TypeAlias", "trapezoid", "zip_strict"]
 
 if sys.version_info >= (3, 11):
     from typing import Self
 else:  # pragma: no cover - exercised only on Python 3.10
-    from typing import Any
-
     try:
         from typing_extensions import Self
     except ImportError:
@@ -817,6 +879,16 @@ trapezoid = getattr(np, "trapezoid", None) or np.trapz
 
 #: ``zip``'s ``strict=`` keyword is 3.10, which is the floor.
 zip_strict = zip
+
+
+class LazyModule:
+    """The module ``name``, imported at the first attribute read from it."""
+
+    def __init__(self, name: str) -> None:
+        self._name = name
+
+    def __getattr__(self, attr: str) -> Any:
+        return getattr(importlib.import_module(self._name), attr)
 '''
 
 PANGO_PY = '''\
@@ -1635,6 +1707,10 @@ Targeted, asserted, one dropped reference each:
     `.svg` published with an atomic rename, under the same content-addressed
     name.
 15. `utils/deprecation.py` -- logs on `algan.manim`, as in 6.
+16. `mobject/graph.py` -- networkx is imported by the first graph rather than
+    by `import algan`, through `manim/_compat.py`'s `LazyModule`.
+17. `utils/space_ops.py` -- `rotation_matrix` works the matrix out itself, the
+    way SciPy does. Upstream imported `scipy.spatial` for that one call.
 """
 
 

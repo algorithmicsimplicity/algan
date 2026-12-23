@@ -2,17 +2,31 @@
 
 from __future__ import annotations
 
+import functools
 import math
+import warnings
 from typing import TYPE_CHECKING
 
 import torch
 
-from algan.animatable_base.animatable import _rejecting_timing_kwargs
+from algan.animatable_base.animatable import (
+    _rejecting_timing_kwargs,
+    attr_ranges_for_mob,
+)
 from algan.animation_timeline.animation_contexts import NoExtra, Off, Seq, Sync
-from algan.animation_timeline.timeline import bump_hierarchy_version
+from algan.animation_timeline.timeline import (
+    _describe_updater,
+    bump_hierarchy_version,
+)
 from algan.constants import easings
-from algan.errors import AlganConfigurationError
+from algan.errors import (
+    AlganConfigurationError,
+    DespawnedMobWarning,
+    UnsupportedFeatureWarning,
+    _user_stacklevel,
+)
 from algan.logging.logger import PERF, get_logger
+from algan.utils.mob_utils import BatchedMobViewSequence
 from algan.utils.tensor_utils import cast_to_tensor, mid_point, squish, unsquish
 
 if TYPE_CHECKING:
@@ -63,6 +77,29 @@ def align_part_lists(mine, theirs, *, make_placeholder) -> tuple[list, list]:
 
 def _identity_contains(values, item):
     return any(value is item for value in values)
+
+
+def _with_reference_swapped(value, old, new):
+    """``value``, an attribute of ``old``'s parent, holding ``new`` in its place.
+
+    Besides the Mob itself, that covers a list or tuple it is in
+    (``Text.image_mobs``) and a sequence of views into it: ``Text.character_mobs``
+    went on showing the glyphs of the hidden template a morph had copied, so
+    ``text[0]`` of what a ``Square`` became edited nothing on screen. Returns
+    ``value`` itself when it does not hold ``old``.
+    """
+    if value is old:
+        return new
+    if isinstance(value, BatchedMobViewSequence) and value.mob is old:
+        return value.onto(new, new.__dict__.get("_morph_members"))
+    if type(value) in (list, tuple) and _identity_contains(value, old):
+        return type(value)(new if item is old else item for item in value)
+    return value
+
+
+#: Parent attributes that hold its children and are kept in step by their own
+#: setters.
+_HIERARCHY_ATTRS = frozenset(("children", "components", "parents"))
 
 
 def _link_stand_in(stand_in, author, *, carry_tag=True, within=None):
@@ -640,7 +677,7 @@ class MobMorphMixin:
             if not (
                 draws_itself and spoken_for(node, owner_ids)
             ) and not _identity_contains(actors, node):
-                self.scene.add_actor(node)
+                self.scene._register_actor(node)
             child_owner = owner_ids if owner_ids is not None else owned_by(node)
             for child in getattr(node, "children", ()):
                 visit(child, child_owner)
@@ -690,7 +727,9 @@ class MobMorphMixin:
         )
         return aligned
 
-    def _expand_n_children(self, n: int, counterparts=None) -> Mob:
+    def _expand_n_children(
+        self, n: int, counterparts=None, *, pads_target: bool = False
+    ) -> Mob:
         """Add ``n`` counterpart-shaped, collapsed children.
 
         Padding a spawned source registers and instantly spawns the new parts;
@@ -722,17 +761,22 @@ class MobMorphMixin:
 
         def make_placeholder(counterpart, *, side):
             placeholder = self._collapsed_child_placeholder(counterpart)
+            placeholder.__dict__["_is_morph_padding"] = pads_target
             placeholders.append(placeholder)
             return placeholder
 
         aligned, _ = align_part_lists(
             parts, counterparts, make_placeholder=make_placeholder
         )
+        shown = self.is_spawned() and not self.is_despawned()
+        rows = self._location_rows() if shown else None
         self._replace_non_component_children(aligned)
-        if self.is_spawned() and not self.is_despawned():
+        if shown:
+            start = self.animation_manager.context.timespan.get_current_time()
             for placeholder in placeholders:
                 self._register_hierarchy_for_render(placeholder)
                 placeholder.spawn(animate=False)
+                self._carry_motion_to(placeholder, start, rows)
         bump_hierarchy_version()
         return self
 
@@ -1091,6 +1135,125 @@ class MobMorphMixin:
         grid._expand_n_batch(target_count - count, points_per_object=per_grid)
         short._memory_per_timestep_cache = None
 
+    @staticmethod
+    def _describe_as_pack(circuit):
+        """Give a circuit its pack encoding, if nothing has yet.
+
+        A lone circuit carries no ``parent_batch_sizes`` and needs none: it is
+        one member. The encoding is the one ``batch_mobs`` writes -- the member
+        count on the circuit, and on each component how many of its rows belong
+        to each member -- so a circuit described here is indexed, scaled and
+        padded like any other pack.
+        """
+        count = circuit.location.shape[-2]
+        if circuit.parent_batch_sizes is None:
+            circuit.parent_batch_sizes = torch.tensor((count,), dtype=torch.long)
+            circuit.singleton_batch_indexing = True
+        for component in circuit.components:
+            rows = component.location.shape[-2]
+            if component.parent_batch_sizes is None and rows % count == 0:
+                component.parent_batch_sizes = torch.full(
+                    (count,), rows // count, dtype=torch.long
+                )
+
+    def _reconcile_circuit_members(self, mine, theirs):
+        """Describe and pad two circuits as packs, when either one is a pack.
+
+        A lone shape becoming the glyphs of a Text ends the morph holding one
+        row per glyph. Left undescribed it was still a lone circuit by every
+        account but its rows: indexing it, or scaling it, raised, and so did
+        the next ``become`` -- ``Square`` to ``Text`` to anything.
+
+        The texture grids are padded here, a whole grid per added member, for
+        the reason :meth:`_reconcile_grid_members` gives; padded row by row, a
+        painted shape's texels would run together across the members.
+
+        Returns whether the two are described as packs now.
+        """
+        sides = (mine, theirs)
+        if all(side.parent_batch_sizes is None for side in sides) or any(
+            node.data_sub_inds is not None
+            for side in sides
+            for node in (side, *side.components)
+        ):
+            return False
+        counts = [side.location.shape[-2] for side in sides]
+        if 0 in counts:
+            return False
+        for side in sides:
+            self._describe_as_pack(side)
+        short, target_count = (
+            (mine, counts[1]) if counts[0] < counts[1] else (theirs, counts[0])
+        )
+        count = min(counts)
+        for grid in (short.grid, short.border_grid):
+            rows = grid.location.shape[-2]
+            # A lone texel is one row every member reads, and stays that.
+            if rows > 1 and rows % count == 0:
+                grid._expand_n_batch(
+                    target_count - count, points_per_object=rows // count
+                )
+        return True
+
+    def _pair_circuit_members(self, mine, theirs, counts, minimize_movement):
+        """Settle which member of ``mine`` becomes which member of ``theirs``.
+
+        Both are packs of one member count by now, the short side padded.
+        ``counts`` is how many members each had before. Notes on ``mine`` which
+        of its members end as the target's own (``_morph_members``), in the
+        target's order: the rest are padding that has shrunk away, and
+        ``text[1]`` after ``"hello"`` became ``"abc"`` was one of those.
+
+        With ``minimize_movement`` the target's members are first re-paired
+        with the nearest of ``mine``. A member is its outline and its texels as
+        much as its row. Only the rows used to move, so glyphs still travelled
+        to their old counterparts, and ended there wearing the colour, and
+        turning about the point, of another glyph.
+        """
+        my_count, their_count = counts
+        total = max(counts)
+        # Where ``_expand_n_batch`` and ``align_part_lists`` put each original
+        # member when they pad: the first slot that repeats it.
+        kept = [-(-i * total // their_count) for i in range(their_count)]
+        if minimize_movement and total > 1:
+            my_kept = [-(-i * total // my_count) for i in range(my_count)]
+            order = self._nearest_member_order(mine, my_kept, theirs, kept, total)
+            permutation = torch.tensor(order, dtype=torch.long)
+            theirs._permute_object_batch(permutation.to(theirs.location.device), 1)
+            for grid in (theirs.grid, theirs.border_grid):
+                texels = grid.location.shape[-2] // total
+                if texels and grid.location.shape[-2] == texels * total:
+                    grid._permute_object_batch(
+                        permutation.to(grid.location.device), texels
+                    )
+            # The outlines are padded, and so re-paired, further on
+            # (``_align_cubic_geometry``).
+            theirs.control_points.__dict__["_morph_member_order"] = order
+            slot_of = {member: slot for slot, member in enumerate(order)}
+            kept = [slot_of[member] for member in kept]
+        object.__setattr__(
+            mine, "_morph_members", None if kept == list(range(total)) else kept
+        )
+
+    @staticmethod
+    def _nearest_member_order(mine, my_kept, theirs, their_kept, total):
+        """The member of ``theirs`` to put in each slot, closest pairs together.
+
+        Only members that were there before padding are matched by distance.
+        Padding has no place of its own, so it goes where a partner is missing.
+        """
+        my_points = cast_to_tensor(mine.location)[0][my_kept]
+        their_points = cast_to_tensor(theirs.location)[0][their_kept]
+        rows, columns = linear_sum_assignment(
+            torch.cdist(my_points, their_points).cpu().numpy()
+        )
+        order = [None] * total
+        for row, column in zip(rows, columns):
+            order[my_kept[row]] = their_kept[column]
+        used = set(order)
+        spare = iter(member for member in range(total) if member not in used)
+        return [next(spare) if member is None else member for member in order]
+
     def _align_cubic_geometry(self, mine, theirs):
         def get_sub_circuits(value):
             starts = (
@@ -1132,14 +1295,24 @@ class MobMorphMixin:
         )
         my_parents = get_parent_circuits(mine)
         their_parents = get_parent_circuits(theirs)
+        # Which member goes in each slot, when ``_pair_circuit_members`` has
+        # re-paired them. Padding takes its shape from the counterpart it ends
+        # up beside.
+        order = theirs.__dict__.pop("_morph_member_order", None)
         difference = len(their_parents) - len(my_parents)
+        if difference < 0:
+            counterparts = my_parents
+            if order is not None:
+                slots = sorted(range(len(order)), key=order.__getitem__)
+                counterparts = [my_parents[slot] for slot in slots]
+            their_parents = theirs._expand_n_list(
+                their_parents, -difference, counterparts=counterparts
+            )
+        if order is not None:
+            their_parents = [their_parents[member] for member in order]
         if difference > 0:
             my_parents = mine._expand_n_list(
                 my_parents, difference, counterparts=their_parents
-            )
-        elif difference < 0:
-            their_parents = theirs._expand_n_list(
-                their_parents, -difference, counterparts=my_parents
             )
 
         my_parent_batches = []
@@ -1208,14 +1381,19 @@ class MobMorphMixin:
             self._reconcile_grid_pair(mine, theirs)
         elif mine._morph_family == "bezier":
             self._reconcile_texture_grids(mine, theirs)
+            member_counts = [side.location.shape[-2] for side in (mine, theirs)]
+            packed = self._reconcile_circuit_members(mine, theirs)
 
         my_children = mine.get_non_component_children()
         their_children = theirs.get_non_component_children()
         difference = len(their_children) - len(my_children)
         if difference > 0:
+            mine.scene.timeline_manager.refuse_new_parts(mine, difference)
             mine._expand_n_children(difference, counterparts=their_children)
         elif difference < 0:
-            theirs._expand_n_children(-difference, counterparts=my_children)
+            theirs._expand_n_children(
+                -difference, counterparts=my_children, pads_target=True
+            )
 
         if mine.num_points_per_object == 4:
             self._align_cubic_geometry(mine, theirs)
@@ -1227,8 +1405,81 @@ class MobMorphMixin:
                 mine._expand_n_batch(difference)
             elif difference < 0:
                 theirs._expand_n_batch(-difference)
-            if minimize_movement:
+            if mine._morph_family == "bezier":
+                if packed:
+                    self._pair_circuit_members(
+                        mine, theirs, member_counts, minimize_movement
+                    )
+            elif minimize_movement:
                 theirs._reorder_batch_to_minimize_movement(mine)
+
+    @staticmethod
+    def _path_starts(mob):
+        """Which segments of a mob of cubic control points start a new path."""
+        points = unsquish(mob.location, -2, 4)[0]
+        count = points.shape[0]
+        previous = torch.arange(-1, count - 1)
+        sizes = mob.parent_batch_sizes
+        lengths = torch.tensor([count]) if sizes is None else sizes.cpu() // 4
+        ends = lengths.cumsum(0)
+        occupied = lengths > 0
+        # The first segment of each member follows its last.
+        previous[(ends - lengths)[occupied]] = ends[occupied] - 1
+        gaps = points[:, 0] - points[previous.to(points.device), -1]
+        return gaps.abs().sum(-1) > 1e-6
+
+    @classmethod
+    def _rows_correspond(cls, mine, theirs):
+        """Whether ``mine`` can morph into ``theirs`` on the rows it has.
+
+        True when both, and each of their components, hold equally many points
+        in equal paths, so that nothing has to be padded.
+        """
+        if mine.location.shape[-2] != theirs.location.shape[-2]:
+            return False
+        if mine.num_points_per_object == 4:
+            count = mine.location.shape[-2]
+            sizes = [
+                [count]
+                if side.parent_batch_sizes is None
+                else side.parent_batch_sizes.tolist()
+                for side in (mine, theirs)
+            ]
+            if (
+                sizes[0] != sizes[1]
+                or sum(sizes[0]) != count
+                or not torch.equal(cls._path_starts(mine), cls._path_starts(theirs))
+            ):
+                return False
+        return len(mine.components) == len(theirs.components) and all(
+            cls._rows_correspond(*pair)
+            for pair in zip(mine.components, theirs.components)
+        )
+
+    def _keep_what_was_drawn(self, mine, theirs):
+        """Before ``mine`` is given other rows in place, set its history aside.
+
+        A morph into something with more points pads ``mine``, which takes new
+        rows, and what was recorded on the old ones was lost with them: a move
+        that had finished before the morph never played, and the Mob stood where
+        it ended from the first frame. ``detach_history`` leaves the earlier
+        frames to a clone, while ``mine`` stays the object it is.
+        """
+        if (
+            mine.scene.timeline_manager.is_replaying()
+            or not mine.is_spawned()
+            or mine.is_despawned()
+            # One of these is drawn by the Mob it belongs to, which came first.
+            or any(
+                component is mine
+                for parent in mine.parents
+                for component in parent.components
+            )
+            or any(node.data_sub_inds is not None for node in mine.get_descendants())
+            or self._rows_correspond(mine, theirs)
+        ):
+            return
+        mine.detach_history()
 
     def _record_same_kind_morph(
         self,
@@ -1240,6 +1491,8 @@ class MobMorphMixin:
         replacement_allowed,
     ):
         am = mine.animation_manager
+        if not replacement_allowed:
+            self._keep_what_was_drawn(mine, theirs)
         with Seq(animation_manager=am):
             with (
                 Off(spawn_at_end=False, animation_manager=am),
@@ -1273,23 +1526,31 @@ class MobMorphMixin:
                 else:
                     child_pairs = list(zip(my_children, their_children))
 
-                for my_child, their_child in child_pairs:
-                    self._dispatch_become(
-                        my_child,
+                settled = [
+                    (
+                        self._dispatch_become(
+                            my_child,
+                            their_child,
+                            minimize_movement=minimize_movement,
+                            strategy=strategy,
+                            replacement_allowed=replacement_allowed,
+                        ),
                         their_child,
-                        minimize_movement=minimize_movement,
-                        strategy=strategy,
-                        replacement_allowed=replacement_allowed,
                     )
+                    for my_child, their_child in child_pairs
+                ]
                 for my_component, their_component in zip(
                     list(mine.components), list(theirs.components)
                 ):
                     # Surface grid rows are a fixed UV topology, not an
                     # unordered point batch. Reordering a collapsed grid by
                     # distance makes every assignment equally good and
-                    # scrambles the target's triangle adjacency.
+                    # scrambles the target's triangle adjacency. A circuit's
+                    # texels are such a grid too, and its members are already
+                    # paired, whole (``_pair_circuit_members``).
                     component_minimize_movement = (
-                        minimize_movement and mine._morph_family != "grid"
+                        minimize_movement
+                        and mine._morph_family not in ("grid", "bezier")
                     )
                     self._dispatch_become(
                         my_component,
@@ -1312,7 +1573,68 @@ class MobMorphMixin:
                 NoExtra(priority_level=1, animation_manager=am),
             ):
                 mine._adopt_structural_attrs(theirs)
+                self._settle_children(
+                    mine, theirs, settled, drop_surplus=replacement_allowed
+                )
+                # A frame being replayed only shows the hierarchy as authored.
+                if not mine.scene.timeline_manager.is_replaying():
+                    mine._stand_for_morph_target(
+                        theirs, {id(theirs_): result for result, theirs_ in settled}
+                    )
         return mine
+
+    @staticmethod
+    def _settle_children(mine, theirs, settled, *, drop_surplus):
+        """Leave ``mine`` with the target's children, in the target's order.
+
+        ``settled`` pairs each child of ``mine`` with the target child it was
+        morphed into. One that shrank away has nothing left to draw: it leaves
+        the hierarchy and the video. Where the morph must keep this Mob's rows
+        and parts (``drop_surplus=False``) it stays, behind the others and marked
+        so that nothing takes it for a part of what the Mob now is. It then
+        waits inside the box of the others: measured where it shrank, it kept a
+        shorter formula as wide as the longer one it had been.
+        """
+        by_target = {id(their_child): result for result, their_child in settled}
+        kept, surplus = [], []
+        for their_child in theirs.get_non_component_children():
+            result = by_target.get(id(their_child))
+            if result is None:
+                continue
+            pads = bool(their_child.__dict__.get("_is_morph_padding"))
+            (surplus if pads else kept).append(result)
+        order = kept + surplus
+        current = mine.get_non_component_children()
+        if {id(child) for child in current} != {id(child) for child in order}:
+            return
+        if surplus and not drop_surplus and kept:
+            low = functools.reduce(
+                torch.minimum, [part.get_bounding_box_min() for part in kept]
+            )
+            high = functools.reduce(
+                torch.maximum, [part.get_bounding_box_max() for part in kept]
+            )
+            for part in surplus:
+                center = part.get_center()
+                inside = torch.maximum(torch.minimum(center, high), low)
+                part.set_location(part.location + (inside - center))
+        if mine.scene.timeline_manager.is_replaying():
+            return
+        for part in kept:
+            part.__dict__.pop("_is_morph_padding", None)
+        for part in surplus:
+            part.__dict__["_is_morph_padding"] = True
+            if drop_surplus:
+                parents = list(part.parents)
+                MobMorphMixin._detach_from_parents(part)
+                _keep_pass_parents(part, parents)
+                part.despawn(animate=False)
+        if drop_surplus and surplus:
+            order = kept
+        elif all(child is wanted for child, wanted in zip(current, order)):
+            return
+        mine._replace_non_component_children(order)
+        bump_hierarchy_version()
 
     def _splice_replacement(self, source, replacement, *, carry_identity=True):
         """Put ``replacement`` in every slot ``source`` holds in its parents.
@@ -1336,8 +1658,11 @@ class MobMorphMixin:
                 for component in parent.components
             ]
             for name, value in list(parent.__dict__.items()):
-                if value is source:
-                    object.__setattr__(parent, name, replacement)
+                if name in _HIERARCHY_ATTRS:
+                    continue
+                swapped = _with_reference_swapped(value, source, replacement)
+                if swapped is not value:
+                    object.__setattr__(parent, name, swapped)
         return replacement
 
     def _morphs_through_stand_in(self):
@@ -1351,6 +1676,75 @@ class MobMorphMixin:
     def _morph_stand_in(self):
         """A copy of this Mob, drawn as it is drawn, for ``become`` to morph."""
         return self.clone(spawn=False)
+
+    def _leave_updaters_behind(self):
+        """Stop the updaters of this Mob, which ``become`` is about to replace.
+
+        What an updater writes is not recorded, so a morph recorded over it would
+        start from where the Mob was before: a label that followed a dot jumped
+        back to where it had been when the updater was added. Removing the
+        updater records where it has brought the Mob.
+        """
+        timeline = self.scene.timeline_manager
+        updaters = timeline.function_timeline.updaters
+        if not updaters or timeline.is_running_updater() or timeline.is_replaying():
+            return
+        members = {id(mob) for mob in self.get_descendants()}
+        running = [
+            index
+            for index, event in enumerate(updaters)
+            if event.time.end_event is None and id(event.caller) in members
+        ]
+        if not running:
+            return
+        for index in running:
+            self.remove_updater(index)
+        described = " and ".join(_describe_updater(updaters[i]) for i in running)
+        them, stop = ("it", "stops") if len(running) == 1 else ("them", "stop")
+        warnings.warn(
+            f"{described[0].upper()}{described[1:]} {stop} here: become() replaces the Mob with the one it "
+            f"returns, which has no updaters. To keep {them} going, add {them} to "
+            "the returned Mob (mob = mob.become(...), then mob.add_updater(...)); "
+            f"if {them} should stop, call remove_updater() before become().",
+            DespawnedMobWarning,
+            stacklevel=_user_stacklevel(),
+        )
+
+    def _location_rows(self):
+        """The ``location`` rows of this Mob and everything below it, each once."""
+        location = self.scene.timeline_manager.attr_to_timeline["location"]
+        rows = [
+            attr_ranges_for_mob(location, mob).tensor()
+            for mob in self.get_descendants()
+            if mob.id in location.mob_id_to_inds
+        ]
+        return torch.unique(torch.cat(rows)) if rows else torch.empty(0).long()
+
+    def _carry_motion_to(self, stand_in, start, rows=None):
+        """Keep a move of this Mob that is still running going on ``stand_in``.
+
+        ``stand_in`` was made from this Mob as its animations will leave it, and
+        is on screen in its place, or beside it, from ``start``, which one started
+        earlier in the same ``Sync`` or ``Lag`` may not have reached the end of.
+        ``rows`` are this Mob's :meth:`_location_rows`, if they were read before
+        ``stand_in`` became part of it.
+        """
+        timeline = self.scene.timeline_manager
+        location = timeline.attr_to_timeline["location"]
+        if rows is None:
+            rows = self._location_rows()
+        if not rows.numel():
+            return
+        timeline.carry_unfinished(
+            stand_in,
+            [
+                (mob, "location", rows)
+                for mob in stand_in.get_descendants()
+                if mob.id in location.mob_id_to_inds
+            ],
+            start,
+            {mob.id for mob in self.get_descendants()},
+        )
 
     @staticmethod
     def _capture_parent_slots(source):
@@ -1558,6 +1952,19 @@ class MobMorphMixin:
         from algan.rendering.pass_identity import is_container
 
         am = source.animation_manager
+        if replacement_allowed:
+            source._leave_updaters_behind()
+        elif am.scene.timeline_manager.is_replayed_over(source):
+            warnings.warn(
+                f"An updater turned {source._describe()} into "
+                f"{target._describe()} while frames were being rendered. That "
+                "is another kind of Mob, which has to be built before the "
+                f"render, so nothing is drawn in place of the {source._describe()} "
+                "in those frames. Spawn both beforehand and have the updater set "
+                "their opacity instead.",
+                UnsupportedFeatureWarning,
+                stacklevel=_user_stacklevel(),
+            )
         replacement = target.clone(add_to_scene=False, spawn=False)
         with Off(animation_manager=am):
             piecewise = self._prepare_piecewise_dissolve(source, replacement, target)
@@ -1577,17 +1984,22 @@ class MobMorphMixin:
                 self._splice_replacement(source, replacement)
 
         with Seq(animation_manager=am):
+            start = am.context.timespan.get_current_time()
             with (
                 Off(spawn_at_end=False, animation_manager=am),
                 NoExtra(priority_level=1, animation_manager=am),
             ):
                 replacement.spawn(animate=False)
+            source._carry_motion_to(replacement, start)
             with Sync(animation_manager=am):
                 self._animate_source_dissolve(source, target, piecewise)
+                # The replacement is a copy of the target: each part has its
+                # own to become, and the parts of one shrunk to a point are all
+                # equally near each other.
                 self._record_same_kind_morph(
                     replacement,
                     target,
-                    minimize_movement=minimize_movement,
+                    minimize_movement=False,
                     strategy="auto",
                     replacement_allowed=True,
                 )
@@ -1596,6 +2008,8 @@ class MobMorphMixin:
                 NoExtra(priority_level=1, animation_manager=am),
             ):
                 source.despawn(animate=False)
+        if not replacement_allowed and not am.scene.timeline_manager.is_replaying():
+            source._note_replaced_by(replacement, returned=False)
         return replacement if replacement_allowed else source
 
     def _record_pn_morph(
@@ -1611,6 +2025,7 @@ class MobMorphMixin:
         )
 
         am = source.animation_manager
+        source._leave_updaters_behind()
         source_conversion = get_morph_conversion(source._morph_family)
         target_conversion = get_morph_conversion(target._morph_family)
         source_soup = convert_to_pn_soup(source, add_to_scene=False)
@@ -1701,8 +2116,10 @@ class MobMorphMixin:
                 Off(spawn_at_end=False, animation_manager=am),
                 NoExtra(priority_level=1, animation_manager=am),
             ):
+                start = am.context.timespan.get_current_time()
                 source.despawn(animate=False)
                 source_soup.spawn(animate=False)
+            source._carry_motion_to(source_soup, start)
             with Sync(runtime=morph_fraction * unit, animation_manager=am):
                 values = {
                     attr: getattr(target_soup, attr)
@@ -2083,7 +2500,9 @@ class MobMorphMixin:
                     # shrinks for the same reason.
                     self._zero_hierarchy_opacity(surrogate)
                     self._register_hierarchy_for_render(surrogate)
+                    start = am.context.timespan.get_current_time()
                     surrogate.spawn(animate=False)
+                    source._carry_motion_to(surrogate, start)
                     pair_specs.append((surrogate, target_primitive, target_index))
 
                 for source_index in unmatched_sources:
@@ -2308,6 +2727,36 @@ class MobMorphMixin:
             "only ImageMob falls back to a dissolve automatically"
         )
 
+    def _warn_if_already_gone(self):
+        """Warn when ``become`` is called on a Mob that has left the video.
+
+        It draws the target from nothing. After an earlier ``become`` whose
+        result was thrown away that is two shapes on screen, the first of which
+        nothing refers to any more.
+        """
+        timeline = self.scene.timeline_manager
+        if (
+            "_warned_off_screen" in self.__dict__
+            or timeline.is_replaying()
+            or timeline.is_running_updater()
+            or not self._has_left_the_video()
+        ):
+            return
+        object.__setattr__(self, "_warned_off_screen", True)
+        reference = self.__dict__.get("_replaced_by")
+        replacement = None if reference is None else reference()
+        stays = (
+            ""
+            if replacement is None or replacement._has_left_the_video()
+            else ", which stays on screen beside the new shape"
+        )
+        warnings.warn(
+            f"become() on {self._describe()} starts from a Mob that is not on "
+            f"screen: {self._describe_departure()}{stays}.{self._departure_advice()}",
+            DespawnedMobWarning,
+            stacklevel=_user_stacklevel(),
+        )
+
     @_rejecting_timing_kwargs
     def become(
         self,
@@ -2352,7 +2801,9 @@ class MobMorphMixin:
             hierarchy that takes this Mob's place under its parent; keep the
             returned Mob for later animation. If False, this Mob keeps its
             identity and class, and pairs that would need a different class
-            dissolve instead of morphing. Defaults to ``None``, meaning True
+            dissolve instead of morphing: what they dissolve into is not part of
+            this Mob, and stays where it is when this Mob is animated afterwards.
+            Defaults to ``None``, meaning True
             normally and False inside an updater. Passing True inside an updater
             raises, because the updater would keep driving this Mob rather than
             the replacement.
@@ -2370,7 +2821,9 @@ class MobMorphMixin:
         :class:`~.Mob`
             The Mob now on screen in the target's shape. With
             ``detach_history=True`` this is a new Mob replacing this one; use it
-            for subsequent animation. Otherwise it is usually this Mob.
+            for subsequent animation. Otherwise it is usually this Mob. Animating
+            or despawning a Mob that was replaced changes nothing on screen, and
+            raises a :class:`~algan.errors.DespawnedMobWarning`.
 
         Raises
         ------
@@ -2388,10 +2841,15 @@ class MobMorphMixin:
         seams mid-morph, and a curve outline is triangulated at the moment it
         swaps kind, so its silhouette at that instant is approximate. A
         mesh-to-curve morph passes through the target's filled triangulation
-        rather than growing curves. Updaters stay on the replaced source and are
-        not moved to the replacement. Glyph views taken from text before a
-        cross-kind replacement still refer to the old text; take them again
-        from the returned Mob.
+        rather than growing curves. Updaters are not moved to a replacement: one
+        that runs on this Mob, or on something below it, stops when it is
+        replaced, with a :class:`~algan.errors.DespawnedMobWarning`, and the morph
+        starts from where the updater brought it. Add it to the returned Mob to
+        keep it going. Another Mob's updater that reads this one through a
+        variable goes on with the replacement once the variable is assigned to it
+        (``dot = dot.become(...)``). Glyph views taken from text before the
+        morph still refer to the old text; take them again from the returned Mob,
+        whose ``text[i]`` is glyph ``i`` of the target.
 
         Examples
         --------
@@ -2424,7 +2882,8 @@ class MobMorphMixin:
             raise AlganConfigurationError(
                 "become requires source and target Mobs in the same Scene"
             )
-        in_updater = self.scene.timeline_manager.is_running_updater()
+        timeline = self.scene.timeline_manager
+        in_updater = timeline.is_running_updater()
         if detach_history is None:
             detach_history = not in_updater
         elif detach_history and in_updater:
@@ -2444,22 +2903,29 @@ class MobMorphMixin:
                 "so become can return and splice the target-class replacement"
             )
 
+        self._warn_if_already_gone()
         am = self.animation_manager
         if detach_history and self._morphs_through_stand_in():
             # A packed selection's history is rows its pack shares with
             # members outside it, which detach_history would hand away with
             # it. A copy takes its place instead -- the selection despawns,
             # leaving the rest of the pack on screen -- and the copy morphs.
+            self._leave_updaters_behind()
+            start = am.context.timespan.get_current_time()
             with Off(animation_manager=am):
                 stand_in = self._morph_stand_in()
                 stand_in.spawn(animate=False)
                 self.despawn(animate=False)
                 self._splice_replacement(self, stand_in)
-            return stand_in.become(
+            self._carry_motion_to(stand_in, start)
+            result = stand_in.become(
                 other_mob,
                 minimize_movement=minimize_movement,
                 strategy=strategy,
             )
+            self._note_replaced_by(result)
+            timeline.register_updater_successor(self, result, history=(self,))
+            return result
         with Off(animation_manager=am):
             source = self
             if detach_history:
@@ -2475,6 +2941,7 @@ class MobMorphMixin:
                 or not target.is_primitive
             )
         ):
+            source._leave_updaters_behind()
             result = self._record_primitive_hierarchy_morph(
                 source,
                 target,
@@ -2493,4 +2960,7 @@ class MobMorphMixin:
         # this Mob has already recorded who stands where (a replacement's
         # splice, a hierarchy morph's _hand_on_structure_identity), and the
         # others return this Mob itself.
+        if result is not self:
+            self._note_replaced_by(result)
+            timeline.register_updater_successor(self, result)
         return result
