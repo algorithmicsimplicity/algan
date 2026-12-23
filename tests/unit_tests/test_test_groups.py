@@ -195,7 +195,6 @@ NOT_IN_GROUPS = frozenset(
         "test_source_key_check_harness.py",
         "test_still_output.py",
         "test_surface_parametric_ranges.py",
-        "test_surface_prep_identity.py",
         "test_taichi_source_key_fingerprint.py",
         "test_tile_state_fills.py",
         "test_verify_baseline_pointer.py",
