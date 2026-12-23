@@ -23,16 +23,6 @@ class MorphConversionError(RuntimeError):
     """A registered family could not be converted to the PN morph medium."""
 
 
-#: What torch says when the bezier tiler hands it an empty tiling. Two spellings
-#: because the tiler reaches torch through ``cat`` on one path and ``stack`` on
-#: the other, depending on where it runs out of tiles; matching only the first
-#: left the second re-raising the crash this fallback exists to prevent.
-_EMPTY_TILING_MESSAGES = (
-    "non-empty list of Tensors",
-    "non-empty TensorList",
-)
-
-
 @dataclass(frozen=True)
 class MorphConversion:
     """Hold one primitive family's conversion to the morph medium and its optional hooks."""
@@ -351,39 +341,23 @@ def _bezier_to_pn_soup(circuit, *, add_to_scene=False):
 
         extent = (projected.amax((-3, -2)) - projected.amin((-3, -2))).clamp_min(1e-4)
         tile_size = float(extent.max() / sqrt(triangle_budget / 2))
-        try:
-            triangulated = TriangulatedBezierCircuit(
-                params,
-                invert=False,
-                stroke_width=0,
-                tile_size=max(tile_size, 1e-4),
-                hash_keys=params,
-                use_cache=True,
-                reverse_points=False,
-                scene=circuit.scene,
-                add_to_scene=False,
-            )
-        except RuntimeError as exc:
-            # A PATH THAT ENCLOSES NOTHING IS AN EMPTY FILL, NOT A FAILURE.
-            # Two crossed lines, a Cross, a DashedLine, an Axes, the rule of a
-            # MathTex: the tiler emits no tiles and its packing step cannot
-            # concatenate an empty list, so the whole conversion used to raise
-            # and `Axes().become(Sphere())` was simply unavailable. What such a
-            # circuit draws is its stroke, and the soup zeroes an unfilled
-            # circuit's opacity a few lines below in any case -- so stand one
-            # degenerate triangle at the path's centroid, which contributes the
-            # rows the morph interpolates and no visible area. Matched on the
-            # message so an unrelated RuntimeError still reaches the caller --
-            # and on BOTH messages an empty tiling can produce, since the tiler
-            # reaches torch through `cat` on one path and `stack` on the other
-            # depending on where it runs out of tiles.
-            if not any(marker in str(exc) for marker in _EMPTY_TILING_MESSAGES):
-                raise
-            local_2d = projected.reshape(-1, 2).mean(0).expand(1, 3, 2)
-        else:
-            triangle_root = triangulated.tiles.children[0]
-            local = triangle_root.corners.location[0].reshape(-1, 3, 3)
-            local_2d = local[..., :2]
+        # A path that encloses nothing (two crossed lines, an Axes, the rule of
+        # a MathTex) comes back as one zero-area triangle at its centre: the
+        # rows the morph interpolates, and no visible area. What such a circuit
+        # draws is its stroke.
+        triangulated = TriangulatedBezierCircuit(
+            params,
+            invert=False,
+            stroke_width=0,
+            tile_size=max(tile_size, 1e-4),
+            hash_keys=params,
+            use_cache=True,
+            reverse_points=False,
+            scene=circuit.scene,
+            add_to_scene=False,
+        )
+        local = triangulated.tiles.children[0].corners.location[0].reshape(-1, 3, 3)
+        local_2d = local[..., :2]
         world = (
             location + local_2d[..., 0:1] * e0 * scale + local_2d[..., 1:2] * e1 * scale
         ).reshape(1, -1, 3)

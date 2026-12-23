@@ -438,6 +438,13 @@ ALWAYS_CI = (
     # The batch sizer prices a color texture for the window it is fetching,
     # from the recording: timeline queries and one sizer call, no render.
     "tests/unit_tests/test_texture_dense_pricing.py::",
+    # What a local process can do to a daemon without its token, a cached
+    # tessellation that is not one, and a path that encloses nothing.
+    "tests/unit_tests/test_daemon_socket.py::test_a_first_line_too_long_is_dropped",
+    "tests/unit_tests/test_daemon_socket.py::test_a_caller_that_stops_mid_handshake_is_let_go",
+    "tests/unit_tests/test_daemon_socket.py::test_an_accepted_run_outlasts_the_handshake_timeout",
+    "tests/unit_tests/test_tessellation_cache.py::test_a_cache_entry_cannot_run_code",
+    "tests/unit_tests/test_batched_bezier_mobs.py::test_a_path_that_encloses_nothing_keeps_its_place_in_the_batch",
 )
 
 # The same for regression tests too slow for the CI budget: they render, or
@@ -589,6 +596,8 @@ ALWAYS_PRE_PR = (
     "tests/unit_tests/test_bezier_acceleration_dedup.py::test_shared_bins_answer_every_query_as_before[0-None-40]",
     "tests/unit_tests/test_bezier_acceleration_dedup.py::test_shared_bins_answer_every_query_as_before[0-0.3-1]",
     "tests/unit_tests/test_bezier_acceleration_dedup.py::test_shared_bins_answer_every_query_as_before[0-1.0-4194304]",
+    # A cancel arriving as its script ends does not stop the daemon.
+    "tests/unit_tests/test_daemon_cancellation.py::test_a_cancel_landing_as_the_script_ends_leaves_the_daemon_serving",
 )
 
 _DURATION_LINE = re.compile(r"^\s*([\d.]+)s (setup|call|teardown)\s+(\S.*?)\s*$")

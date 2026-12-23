@@ -102,8 +102,9 @@ dependencies = [
     "tqdm>=4.51.0",
     # glTF/glB/OBJ/PLY parsing for ThreeDModelMob (algan.mobs.three_d_models).
     # Unlike the FBX path this needs no native library, so it is a core
-    # dependency rather than an extra.
-    "trimesh>=4.0.0",
+    # dependency rather than an extra. 5.0 is where FilePathResolver gained
+    # allow_anywhere, which the glTF loader passes.
+    "trimesh>=5.0.0",
     # glTF animation playback (algan.mobs.three_d_models.gltf_loader). Pure
     # Python and small; without it glTF animation silently degrades to a
     # static model instead of failing loudly, so it is core rather than an

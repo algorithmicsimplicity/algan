@@ -276,6 +276,19 @@ def _is_int_rgb(value):
     )
 
 
+def _takes_a_color(key, value):
+    """Whether the Manim constructor keyword ``key`` is given a color, or several.
+
+    Having "color" in the name is not enough: a vector field's
+    ``max_color_scheme_value`` is a number and its ``color_scheme`` a function,
+    and read as colors they reached Manim as ``"#000001"`` or not at all.
+    ``checkerboard_colors=False`` is how Manim spells a surface with none.
+    """
+    if key == "checkerboard_colors" and value is False:
+        return False
+    return key in ("color", "colors") or key.endswith(("_color", "_colors"))
+
+
 def _color_kwarg_to_manim(value, root_conventions):
     """A color keyword of a compatibility constructor, ready for ``to_manim``.
 
@@ -1232,7 +1245,7 @@ class ManimCompatMob(ManimMob):
         kwargs = {
             key: (
                 _color_kwarg_to_manim(value, self._root_conventions)
-                if "color" in key
+                if _takes_a_color(key, value)
                 else value
             )
             for key, value in kwargs.items()

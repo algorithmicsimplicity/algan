@@ -30,6 +30,7 @@ import torch.nn.functional as F
 from algan.animatable_base.mob import Mob
 from algan.constants.color import GREEN, WHITE
 from algan.constants.spatial import DOWN, RIGHT
+from algan.errors import AlganConfigurationError
 from algan.geometry.geometry import get_2d_polygon_mask
 from algan.logging.logger import get_logger
 from algan.mobs.shapes_2d import TriangleTriangulated
@@ -540,7 +541,9 @@ def _load_tessellation(file_path):
     if not os.path.exists(file_path):
         return None
     try:
-        return torch.load(file_path, map_location=_ANIMATION_DEVICE)
+        # Tensors and plain containers only. PyTorch before 2.6 otherwise
+        # unpickles whatever the file holds, which can run code.
+        return torch.load(file_path, map_location=_ANIMATION_DEVICE, weights_only=True)
     except Exception as error:  # noqa: BLE001 - a corrupt cache must never be fatal
         get_logger().warning(
             f"Tessellation cache entry {os.path.basename(file_path)} could not "
@@ -586,9 +589,14 @@ class TriangulatedBezierCircuit(Mob):
         all_triangles = []
         all_tiles = []
         all_pack_counts = []
+        if len(paths) == 0:
+            raise AlganConfigurationError(
+                "TriangulatedBezierCircuit requires at least one path"
+            )
         if hash_keys is None:
             hash_keys = [None for _ in range(len(paths))]
         for path, hash_key in zip(paths, hash_keys):
+            outline = path[..., :2]
             found_hash = False
             if hash_key is not None:
                 n = 12
@@ -647,9 +655,7 @@ class TriangulatedBezierCircuit(Mob):
                     tile_size=tile_size,
                     reverse_points=reverse_points,
                 )
-                if tiles is None:
-                    continue
-                if hash_key is not None:
+                if tiles is not None and hash_key is not None:
                     Path(file_path).parent.mkdir(parents=True, exist_ok=True)
                     normalized = tiles - _tile_origin(offset)
                     # Published by rename, so a process killed mid-write (or a
@@ -661,15 +667,24 @@ class TriangulatedBezierCircuit(Mob):
                     # same bits rather than the same to within float32 rounding.
                     tiles = _denormalize_tiles(normalized, offset)
 
-            tile_sizes, tile_grid_id, grid_width, grid_height = tile_counts
+            if tiles is None or tile_counts[0].sum() == 0:
+                # An outline that encloses nothing (a point, two crossed lines,
+                # the rule of a MathTex) is an empty fill, not a failure. One
+                # zero-area triangle at its centre draws nothing and keeps the
+                # path's row in the batch, so the other paths' indices hold.
+                centre = outline.reshape(-1, 2).mean(0).float()
+                tiles = centre.expand(1, 3, 2)
+                pack_counts = torch.ones(1, dtype=torch.long)
+            else:
+                tile_sizes, tile_grid_id, grid_width, grid_height = tile_counts
 
-            k = 2
-            k_id = (tile_grid_id % grid_width) // k + (
-                (tile_grid_id // grid_width) // k
-            ) * ((grid_width // k) + 1)
-            k_id = k_id.unique(return_inverse=True)[1]
+                k = 2
+                k_id = (tile_grid_id % grid_width) // k + (
+                    (tile_grid_id // grid_width) // k
+                ) * ((grid_width // k) + 1)
+                k_id = k_id.unique(return_inverse=True)[1]
 
-            tiles, pack_counts = packed_reorder(tiles, tile_sizes, k_id)
+                tiles, pack_counts = packed_reorder(tiles, tile_sizes, k_id)
             triangle_corners = torch.cat((tiles, torch.zeros_like(tiles[..., :1])), -1)
             tile_centers = torch.cat(
                 [
@@ -680,16 +695,8 @@ class TriangulatedBezierCircuit(Mob):
             all_tiles.append(tile_centers)
             all_triangles.append(triangle_corners)
             all_pack_counts.append(pack_counts)
-        tiles = (
-            torch.cat(all_tiles)
-            if len(all_tiles) > 0
-            else torch.tensor((0, 0, 0)).view(1, 1, 3)
-        )
-        triangles = (
-            torch.cat(all_triangles)
-            if len(all_triangles) > 0
-            else torch.tensor((0, 0, 0)).view(1, 1, 3).expand(-1, 3, -1)
-        )
+        tiles = torch.cat(all_tiles)
+        triangles = torch.cat(all_triangles)
         kwargs.pop("animate_creation", None)
         super().__init__(*args, **kwargs)
         kwargs["scene"] = self.scene
