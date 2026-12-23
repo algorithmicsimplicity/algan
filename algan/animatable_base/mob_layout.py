@@ -324,7 +324,8 @@ class MobLayoutMixin:
         point = cast_to_direction("point", point).to(
             device=self.location.device, dtype=self.location.dtype
         )
-        return self.move(point - self.get_center())
+        with self._aiming(lambda mob: mob.location + point - mob.get_center()):
+            return self.move(point - self.get_center())
 
     def _screen_point_at_depth(
         self, screen_position: torch.Tensor, depth_point: torch.Tensor
@@ -709,7 +710,12 @@ class MobLayoutMixin:
             raise AlganConfigurationError("width must be positive")
         if torch.any(current_width <= torch.finfo(current_width.dtype).eps):
             raise AlganConfigurationError("cannot scale a Mob with zero width")
-        return self.scale(width / current_width)
+        with self._aiming(
+            lambda mob: mob._basis_scaled_to(
+                width / mob.get_width() * mob.scale_coefficient
+            )
+        ):
+            return self.scale(width / current_width)
 
     def scale_to_height(self, height: float | torch.Tensor) -> MobLayoutMixin:
         """Resize the Mob uniformly until it is a given height.
@@ -747,7 +753,12 @@ class MobLayoutMixin:
             raise AlganConfigurationError("height must be positive")
         if torch.any(current_height <= torch.finfo(current_height.dtype).eps):
             raise AlganConfigurationError("cannot scale a Mob with zero height")
-        return self.scale(height / current_height)
+        with self._aiming(
+            lambda mob: mob._basis_scaled_to(
+                height / mob.get_height() * mob.scale_coefficient
+            )
+        ):
+            return self.scale(height / current_height)
 
     @animated_function(animated_args={"interpolation": 0.0})
     def _scale_about_point_along_world_axes(
@@ -842,24 +853,33 @@ class MobLayoutMixin:
         axes).
         """
         bottom_left, top_right = self._validate_screen_rectangle(bottom_left, top_right)
-        axes = self._screen_axes()
-        bbox = self._get_bounding_box_aligned_to(axes)
-        source_center = (
-            bbox.amin(-2, keepdim=True) + bbox.amax(-2, keepdim=True)
-        ) * 0.5
-        scale, target_center = self._solve_screen_rectangle_fit(
-            bbox, source_center, bottom_left, top_right, preserve_aspect_ratio, axes
-        )
 
-        with Sync(animation_manager=self.animation_manager):
-            self._scale_about_point_along_world_axes(
-                scale,
-                source_center,
-                axes=None if preserve_aspect_ratio else axes,
+        def solve(mob):
+            axes = mob._screen_axes()
+            bbox = mob._get_bounding_box_aligned_to(axes)
+            source_center = (
+                bbox.amin(-2, keepdim=True) + bbox.amax(-2, keepdim=True)
+            ) * 0.5
+            scale, target_center = mob._solve_screen_rectangle_fit(
+                bbox, source_center, bottom_left, top_right, preserve_aspect_ratio, axes
             )
+            return (
+                {
+                    "scale": scale,
+                    "about_point": source_center,
+                    "axes": None if preserve_aspect_ratio else axes,
+                },
+                target_center - source_center,
+            )
+
+        scaling, displacement = solve(self)
+        with Sync(animation_manager=self.animation_manager):
+            self._scale_about_point_along_world_axes(**scaling)
+            self._note_aim("scale", scaling["scale"], lambda mob: solve(mob)[0])
             # Scaling about the camera-aligned box center leaves that point
             # fixed, so translating by the solved residual is exact.
-            self.move(target_center - source_center)
+            with self._aiming(lambda mob: mob.location + solve(mob)[1]):
+                self.move(displacement)
         return self
 
     def get_boundary_point(self, direction: torch.Tensor) -> torch.Tensor:
@@ -934,19 +954,23 @@ class MobLayoutMixin:
         """
         from algan.animatable_base.mob import Mob
 
-        if isinstance(value, Mob):
-            value = value.location
-        value = cast_to_tensor(value)
         if not hasattr(indices, "__len__"):
             indices = [indices]
-        if value.shape[-1] != 1:
-            value = value[..., indices]
-        new_location = self.location.clone()
-        new_location[..., indices] = value
+
+        def with_coordinates(mob):
+            coordinates = cast_to_tensor(
+                value.location if isinstance(value, Mob) else value
+            )
+            if coordinates.shape[-1] != 1:
+                coordinates = coordinates[..., indices]
+            new_location = mob.location.clone()
+            new_location[..., indices] = coordinates
+            return new_location
+
         # The other axes come from where the Mob is now, so the whole point is
         # not a destination.
-        with self._writing_a_displacement():
-            self.location = new_location
+        with self._writing_a_displacement(), self._aiming(with_coordinates, value):
+            self.location = with_coordinates(self)
         return self
 
     def get_coord(

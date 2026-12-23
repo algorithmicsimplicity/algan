@@ -2651,6 +2651,19 @@ class UpdaterEvent:
         replacements.sort(key=lambda pair: id(pair[0]))
         return tuple(replacements)
 
+    def replacement_signature_as_of(self, mob_id):
+        """Return ``(original, clone)`` pairs standing for the Mobs as they were
+        before any Mob with an id of ``mob_id`` or more was made: the first
+        clone a later ``detach_history`` made has kept the rows of that moment.
+        """
+        replacements = []
+        for original, clones in self._history_clones.values():
+            later = [clone for clone in clones if clone.id >= mob_id]
+            if later and original.id < mob_id:
+                replacements.append((original, min(later, key=lambda clone: clone.id)))
+        replacements.sort(key=lambda pair: id(pair[0]))
+        return tuple(replacements)
+
     def invocation_for_signature(self, signature):
         """Build a view of the caller graph containing historical Mobs.
 
@@ -2930,6 +2943,13 @@ class AnimationTimeline:
         # Every UpdaterSpan end_updater closed, in order, so a failed block's
         # removals can be reopened (roll_back_recording).
         self._updater_end_log = []
+        # What was recorded since an updater was removed inside a block that is
+        # still open, so its state can be corrected once the block's length is
+        # known; None when there is no such removal (updater_settlement.py).
+        self.unsettled_removals = None
+        # The EditRecords of the call _rerun_at_its_end is running, whose
+        # pre-values are taken again as it reaches each write; else None.
+        self._retaken_edits = None
         # A resolved prefix is immutable once all contexts containing it have
         # exited: later edits depend on its per-row ends, but can never change
         # an earlier edit's replay window.  Reusing this checkpoint turns a
@@ -2987,6 +3007,9 @@ class AnimationTimeline:
         # The (replacement id, clone id) pairs among them that come from
         # register_updater_successor: those two can differ in class and parts.
         self._updater_successors = set()
+        # While set, updaters replay on the Mobs as they were before this id
+        # was given out (replaying_mobs_as_of).
+        self._replay_mobs_as_of = None
         # Bumped whenever register_updater_history_split actually adds an
         # entry; invalidates every UpdaterEvent's _known_clone_ids memo.
         self._updater_clone_version = 0
@@ -3457,7 +3480,13 @@ class AnimationTimeline:
             len(self._updater_end_log),
             self.last_recorded_event,
             RECORDING_REWRITE_VERSION[0],
+            self.unsettled_count(),
         )
+
+    def unsettled_count(self):
+        """How much :attr:`unsettled_removals` has logged so far."""
+        unsettled = self.unsettled_removals
+        return 0 if unsettled is None else len(unsettled.log)
 
     def roll_back_recording(self, checkpoint):
         """Drop everything recorded since ``checkpoint``
@@ -3479,6 +3508,7 @@ class AnimationTimeline:
             end_count,
             last_event,
             version,
+            unsettled_count,
         ) = checkpoint
         functions = self.function_timeline
         if (
@@ -3527,6 +3557,8 @@ class AnimationTimeline:
         for span in self._updater_end_log[end_count:]:
             span.end_event = None
         del self._updater_end_log[end_count:]
+        if self.unsettled_removals is not None:
+            self.unsettled_removals.roll_back(unsettled_count)
         self.last_recorded_event = last_event
         if self._resolved_prefix_count > edit_count:
             self._resolved_prefix_count = 0
@@ -3543,7 +3575,70 @@ class AnimationTimeline:
         functions.invalidate_window_cache()
         return True
 
-    def record_updater_removal(self, writes, mob_id, end_event, removal_time):
+    @contextlib.contextmanager
+    def replaying_mobs_as_of(self, mob_id):
+        """Replay updaters on every Mob as it was before the Mob with the id
+        ``mob_id`` was made, whatever has been done to its structure since.
+        """
+        # Those clones end where the Mob was detached, which may be the very
+        # time that is materialized.
+        lifespans = {
+            clone.lifespan: clone.lifespan.end
+            for clone in (
+                next((clone for _, clone in entries if clone.id >= mob_id), None)
+                for entries in self._updater_history_clones.values()
+            )
+            if clone is not None
+        }
+        previous = self._replay_mobs_as_of
+        self._replay_mobs_as_of = mob_id
+        try:
+            for lifespan in lifespans:
+                lifespan.end = _never
+            yield
+        finally:
+            for lifespan, end in lifespans.items():
+                lifespan.end = end
+            self._replay_mobs_as_of = previous
+
+    def updater_writes_at(
+        self, event, time, animation_manager, preserve_replay_resolution=True
+    ):
+        """What updater ``event`` writes at ``time``: ``(attr, rows, value)`` each.
+
+        The whole updater chain is materialized, not only this one: an updater
+        may read state written by an earlier one (a satellite following a
+        rotating hub), and replaying it alone against authoring-time state would
+        make it read the hub's stale orientation. ``event`` must not have ended.
+        """
+        # Deferred: animation_contexts imports TimelineSpan from this module.
+        from algan.animation_timeline.animation_contexts import Off
+
+        # Its own start, for one removed as it is added: resolved through
+        # another span, the two may differ by a rounding.
+        time = max(float(time), float(event.time.start))
+        previous_capture, writes = self.begin_updater_write_capture(event)
+        try:
+            with (
+                self.preserving_authoring_state(
+                    preserve_replay_resolution=preserve_replay_resolution
+                ),
+                Off(
+                    record_attr_modifications=False,
+                    record_funcs=False,
+                    priority_level=math.inf,
+                    animation_manager=animation_manager,
+                ),
+            ):
+                self.set_state_to_times(cast_to_tensor(time).reshape(1))
+        finally:
+            self.end_updater_write_capture(previous_capture)
+            self.clear_buffers()
+        return writes
+
+    def record_updater_removal(
+        self, writes, mob_id, end_event, removal_time, removal=None
+    ):
         """Record the state a removed updater left behind (``writes``, as
         :meth:`begin_updater_write_capture` collected them) at ``end_event``.
 
@@ -3565,30 +3660,47 @@ class AnimationTimeline:
         instant write after it) get the write after everything, as before,
         which holds its value over what is still running. Returns the
         functions it cancels that way, for the caller to report.
+
+        ``removal``, a :class:`~.RemovalRecord`, is told what is written, so the
+        removal can be taken back and recorded again once the block it is in
+        has rescaled.
         """
         if not writes:
             return []
+
+        def hold(attr_name, rows, value):
+            self.modify_attribute_and_record(
+                attr_name, mob_id, False, rows, value, end_event
+            )
+            if removal is not None:
+                removal.note_hold(*self._edits_in_order[-1])
+
         # The first function application recorded on each written row that is
         # still running at the removal, and everything recorded after it.
         by_attr = {}
         for attr_name, indexes, value in writes:
             by_attr.setdefault(attr_name, []).append((indexes.view(-1), value))
+        written_rows = {
+            attr_name: torch.cat([rows for rows, _ in entries])
+            for attr_name, entries in by_attr.items()
+        }
         touched = {}
-        for attr_name, entries in by_attr.items():
-            rows = torch.cat([rows for rows, _ in entries])
+        for attr_name, rows in written_rows.items():
             for edit in self.attr_to_timeline[attr_name].edits:
                 event = edit.event
+                # To within a rounding: in a block that has rescaled, two
+                # animations' times are not resolved through the same span.
                 if event is None or not (
-                    event.time.start <= removal_time < event.time.end
+                    event.time.start - 1e-9 <= removal_time < event.time.end - 1e-9
                 ):
                     continue
                 if torch.isin(edit.indexes.view(-1), rows).any():
                     touched[id(event)] = event
         if not touched:
+            if removal is not None:
+                removal.note_state(self, written_rows)
             for attr_name, indexes, value in writes:
-                self.modify_attribute_and_record(
-                    attr_name, mob_id, False, indexes, value, end_event
-                )
+                hold(attr_name, indexes, value)
             return []
 
         running = sorted(touched.values(), key=lambda e: e.seq)
@@ -3598,9 +3710,7 @@ class AnimationTimeline:
         # all have to start no earlier than the removal: one that started
         # before it, or a plain write among them, has a recorded past the
         # updater's state cannot be put under.
-        involved = {}
-        for attr_name, entries in by_attr.items():
-            involved[attr_name] = torch.cat([rows for rows, _ in entries])
+        involved = dict(written_rows)
         events = []
         event_ids = set()
         rebase = True
@@ -3637,10 +3747,10 @@ class AnimationTimeline:
             if not rebase:
                 break
         if not rebase:
+            if removal is not None:
+                removal.note_state(self, written_rows)
             for attr_name, indexes, value in writes:
-                self.modify_attribute_and_record(
-                    attr_name, mob_id, False, indexes, value, end_event
-                )
+                hold(attr_name, indexes, value)
             return running
         event_rows = {}
         for event in events:
@@ -3651,6 +3761,8 @@ class AnimationTimeline:
         event_rows = {a: torch.cat(r) for a, r in event_rows.items()}
 
         bump_recording_rewrite_version()
+        if removal is not None:
+            removal.note_state(self, involved)
         # Roll the running functions' rows back to what they held before the
         # first of them ran (their recorded pre-values, latest first).
         records = [
@@ -3679,14 +3791,7 @@ class AnimationTimeline:
                 )
                 if not bool(covered.all()):
                     keep = (~covered).nonzero().view(-1)
-                    self.modify_attribute_and_record(
-                        attr_name,
-                        mob_id,
-                        False,
-                        rows[keep],
-                        _rows_of(value, keep, rows.numel()),
-                        end_event,
-                    )
+                    hold(attr_name, rows[keep], _rows_of(value, keep, rows.numel()))
                 if not bool(covered.any()):
                     continue
                 keep = covered.nonzero().view(-1)
@@ -3705,57 +3810,104 @@ class AnimationTimeline:
                 )
                 timeline.edits.insert(position, edit)
                 self._edits_in_order.append((boundary_seq, attr_name, edit))
+                if removal is not None:
+                    removal.note_hold(boundary_seq, attr_name, edit)
         # Re-run the functions from the boundary state at their final
         # parameters, exactly as a one-frame replay at their end does, taking
         # each edit's new pre-values on the way.
         for event in events:
-            if event.absolute_target is not None:
-                # The line asked for a value, not a change: reach it from the
-                # state the updater left, not from the one the line saw.
-                target, include_descendants = event.absolute_target
-                current = event.caller.get_animated_attribute(
-                    event.kwargs["attr"],
-                    include_descendants=include_descendants,
-                    copy=False,
-                )
-                event.kwargs["change"] = target.to(current.device) - current
-            kwargs = dict(event.kwargs.items())
+            if removal is not None:
+                for edit in event.recorded_edit_records:
+                    removal.note_rebased_edit(edit)
+                if event.absolute_target is not None:
+                    removal.note_rebased_change(event)
+            self._aim_at_absolute_target(event)
+            self._rerun_at_its_end(event)
+        # Edits were inserted and earlier pre-values rewritten: what was
+        # prepared or resolved from the log no longer describes it.
+        self._edit_order_dirty = True
+        self._forget_resolved_windows()
+        self._recording_was_rewritten(bump=False)
+        return []
+
+    def _aim_at_absolute_target(self, event):
+        """Work an assignment's recorded change out again from the current state.
+
+        The line asked for a value, not a change: reach it from the state its
+        caller is in now, not from the one the line saw. Leaves an event that
+        has no ``absolute_target`` alone.
+        """
+        if event.absolute_target is None:
+            return
+        target, include_descendants = event.absolute_target
+        current = event.caller.get_animated_attribute(
+            event.kwargs["attr"],
+            include_descendants=include_descendants,
+            copy=False,
+        )
+        event.kwargs["change"] = target.to(current.device) - current
+
+    def _rerun_at_its_end(self, event):
+        """Run a recorded call on the authoring state at its final parameters,
+        exactly as a one-frame replay at its end does, taking each of its
+        edits' pre-values again as it reaches that write.
+        """
+        kwargs = dict(event.kwargs.items())
+        if event.animated_args:
             a = event.easing(torch.ones((1, 1, 1)))
             for k in event.animated_args:
                 kwargs[k] = torch.lerp(
                     cast_to_tensor(event.animated_args[k]), event.kwargs[k], a
                 )
-            if TIME_PARAMETER_NAME in kwargs:
-                kwargs[TIME_PARAMETER_NAME] = cast_to_tensor(
-                    event.time.end - event.time.start
-                ).view(-1, 1, 1)
-            for (attr_name, *_), edit in zip(
-                event.recorded_edits, event.recorded_edit_records
-            ):
-                edit.values = self.attr_to_timeline[attr_name].get(
-                    edit.indexes.view(-1)
-                )
-            previous_event = self._active_replay_event
-            previous_edit_index = self._active_replay_edit_index
-            self._active_replay_event = event
-            self._active_replay_edit_index = 0
-            try:
-                _call_recorded(event.function, event.caller, kwargs)
-            finally:
-                self._active_replay_event = previous_event
-                self._active_replay_edit_index = previous_edit_index
-        # Edits were inserted and earlier pre-values rewritten: what was
-        # prepared or resolved from the log no longer describes it.
-        self._edit_order_dirty = True
+        if TIME_PARAMETER_NAME in kwargs and getattr(event, "time", None) is not None:
+            kwargs[TIME_PARAMETER_NAME] = cast_to_tensor(
+                event.time.end - event.time.start
+            ).view(-1, 1, 1)
+        records = event.recorded_edit_records
+        for (attr_name, *_), edit in zip(event.recorded_edits, records):
+            edit.values = self.attr_to_timeline[attr_name].get(edit.indexes.view(-1))
+        previous = (
+            self._active_replay_event,
+            self._active_replay_edit_index,
+            self._retaken_edits,
+        )
+        self._active_replay_event = event
+        self._active_replay_edit_index = 0
+        # A topology split replaces a call's entries without their records.
+        self._retaken_edits = (
+            records if len(records) == len(event.recorded_edits) else None
+        )
+        try:
+            _call_recorded(event.function, event.caller, kwargs)
+        finally:
+            (
+                self._active_replay_event,
+                self._active_replay_edit_index,
+                self._retaken_edits,
+            ) = previous
+
+    def _forget_resolved_windows(self):
+        """Resolve every replay window from the start next time: an edit the
+        resolver had already passed has changed.
+        """
         self._resolved_prefix_count = 0
         self._resolved_prefix_seq = -1
         self._resolved_row_ends = {}
         self._row_ends_capacity = {}
+
+    def _recording_was_rewritten(self, bump=True):
+        """Drop what was derived from the recording, which was changed in place.
+
+        ``bump`` also says so to a block that would otherwise take the recording
+        back by dropping its tail (:meth:`roll_back_recording`).
+        """
+        if bump:
+            bump_recording_rewrite_version()
         self._replay_windows_resolved = False
+        self._plain_write_window_cache = None
         for timeline in self.attr_to_timeline.values():
             timeline.invalidate_prepared_queries()
         self.function_timeline.invalidate_window_cache()
-        return []
 
     def note_hierarchy_change(self, parent):
         """Warn if ``parent``'s children just changed underneath a live updater.
@@ -3834,6 +3986,10 @@ class AnimationTimeline:
             # edit log (which is what a topology split used to do, once per
             # entry) is quadratic in how much the scene has recorded.
             event.recorded_edit_records.append(edit)
+        elif self.unsettled_removals is not None:
+            self.unsettled_removals.note_plain_edit(
+                attr_name, mob_id, include_descendants, edit
+            )
         self._replay_windows_resolved = False
         return self
 
@@ -3854,6 +4010,10 @@ class AnimationTimeline:
             return None
         if consume:
             self._active_replay_edit_index += 1
+        elif self._retaken_edits is not None:
+            # The write that asks is about to be made (_rerun_at_its_end).
+            edit = self._retaken_edits[index]
+            edit.values = self.attr_to_timeline[attr_name].get(edit.indexes.view(-1))
         return inds
 
     def note_unrecorded_replay_write(self, mob):
@@ -5239,7 +5399,11 @@ class AnimationTimeline:
                 flat_inds = active_time_inds.squeeze(-1)
                 queried_times = times[flat_inds].detach().cpu().tolist()
                 for index, time in zip(flat_inds.tolist(), queried_times):
-                    signature = f.replacement_signature_at(time)
+                    signature = (
+                        f.replacement_signature_at(time)
+                        if self._replay_mobs_as_of is None
+                        else f.replacement_signature_as_of(self._replay_mobs_as_of)
+                    )
                     key = tuple(
                         (id(original), id(clone)) for original, clone in signature
                     )

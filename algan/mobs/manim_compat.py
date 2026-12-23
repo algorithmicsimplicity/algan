@@ -1581,9 +1581,13 @@ class ManimCompatMob(ManimMob):
         # center, which can differ from this Mob's location (e.g. Arrow's shaft).
         # Delegated queries synchronize the backing Manim geometry lazily, as
         # they already do for native rotations and parent-driven translations.
-        if arc_angle is None:
-            return self.set_location(target, recursive=recursive, **kwargs)
-        return self._move_along_arc(target, arc_angle, recursive=recursive, **kwargs)
+        # A displacement, not a destination.
+        with self._writing_a_displacement():
+            if arc_angle is None:
+                return self.set_location(target, recursive=recursive, **kwargs)
+            return self._move_along_arc(
+                target, arc_angle, recursive=recursive, **kwargs
+            )
 
     @_scaled_natively_during_replay
     def scale(self, scale_factor, **kwargs):
@@ -1675,9 +1679,12 @@ class ManimCompatMob(ManimMob):
         :class:`~algan.mobs.manim_compat.ManimCompatMob`
             This Mob, so calls can be chained.
         """
-        if about is None:
-            about = self.get_center()
-        return Mob.rotate(self, angle, axis, about, degrees=degrees)
+        if about is not None:
+            return Mob.rotate(self, angle, axis, about, degrees=degrees)
+        about = self.get_center()
+        Mob.rotate(self, angle, axis, about, degrees=degrees)
+        self._note_aim("about", about, lambda mob: {"about": mob.get_center()})
+        return self
 
     def set(self, **kwargs):
         """Set attributes on the Mob, as either Algan's ``set`` or Manim's.

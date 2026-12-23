@@ -30,7 +30,7 @@ import warnings
 import weakref
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import wraps
 from itertools import islice
 
@@ -61,6 +61,7 @@ from algan.animation_timeline.timeline import (  # noqa: F401
     _opt_disabled,
     bump_recording_rewrite_version,
 )
+from algan.animation_timeline.updater_settlement import _ITSELF, UnsettledRemovals
 from algan.constants.color import BLACK, Color
 from algan.errors import (
     AlganConfigurationError,
@@ -200,6 +201,22 @@ def _warn_removal_cancels(cancelled, mob):
         f"the animation starts from that state.",
         AlganWarning,
         stacklevel=_user_stacklevel(),
+    )
+
+
+def _note_unrecorded_call(mob, func, args, kwargs):
+    """Tell the timeline which call the instant edits made inside come from.
+
+    Only while an updater removed in a block that is still open may yet have to
+    be corrected: what an instant write meant (``Off(): mob.move(UP)``) then
+    decides where it leaves the Mob
+    (``algan/animation_timeline/updater_settlement.py``).
+    """
+    unsettled = mob.scene.timeline_manager.unsettled_removals
+    if unsettled is None:
+        return nullcontext()
+    return unsettled.noting_call(
+        func, mob, {**kwargs, **_arguments_by_name(func, args)}
     )
 
 
@@ -420,8 +437,11 @@ def animated_function(
                 # Spawned but non-recording (e.g. inside Off(record_funcs=
                 # False)): attribute edits still record timestamps against
                 # the current context, so keep the context wrap.
-                with AnimationContext(
-                    record_funcs=False, animation_manager=self.animation_manager
+                with (
+                    AnimationContext(
+                        record_funcs=False, animation_manager=self.animation_manager
+                    ),
+                    _note_unrecorded_call(self, func, args, kwargs),
                 ):
                     return func(self, *args, **kwargs)
             else:
@@ -1116,6 +1136,16 @@ class Animatable:
         ``Off()`` write of the same attribute) is cancelled from here on, with
         an :class:`.AlganWarning`: the Mob holds the updater's state.
 
+        A block that sets its length as it exits (``Seq(runtime=...)``,
+        ``Audio``, ``Speech``, ``equalize_runtimes``) moves the time of a
+        removal made inside it, and with it the state the updater leaves. The
+        state, and what the block does to the Mob after the removal, is
+        corrected when the block exits: ``move`` goes on from where the Mob now
+        is, and ``move_to`` still ends where the line said. Until then the
+        Mob's attributes read as if the block kept its own timing, so a value
+        the script computes from them inside the block
+        (``x = mob.location``) stays as it was read.
+
         Parameters
         ----------
         updater_id
@@ -1158,30 +1188,20 @@ class Animatable:
             record_funcs=False, animation_manager=self.animation_manager
         ) as context:
             # Materialize the whole updater chain at the removal boundary before
-            # ending this event. A removed updater may read state written by an
-            # earlier updater (a satellite following a rotating hub); replaying
-            # only this event against authoring-time state would make it read the
-            # hub's stale initial orientation and snap backwards on the last frame.
-            previous_capture, writes = timeline.begin_updater_write_capture(event)
-            try:
-                with (
-                    timeline.preserving_authoring_state(
-                        preserve_replay_resolution=preserve_replay_resolution
-                    ),
-                    Off(
-                        record_attr_modifications=False,
-                        record_funcs=False,
-                        priority_level=float("inf"),
-                        animation_manager=self.animation_manager,
-                    ),
-                ):
-                    timeline.set_state_to_times(
-                        cast_to_tensor(context.timespan.current_time).reshape(1)
-                    )
-            finally:
-                timeline.end_updater_write_capture(previous_capture)
-                timeline.clear_buffers()
-
+            # ending this event.
+            writes = timeline.updater_writes_at(
+                event,
+                context.timespan.current_time,
+                self.animation_manager,
+                preserve_replay_resolution=preserve_replay_resolution,
+            )
+            record = None
+            if preserve_replay_resolution and not timeline.is_replaying():
+                # An open block may rescale on exit, which moves the time this
+                # runs at: keep what it takes to correct the state then.
+                if timeline.unsettled_removals is None:
+                    timeline.unsettled_removals = UnsettledRemovals(timeline)
+                record = timeline.unsettled_removals.begin(event)
             span = timeline.end_updater(updater_id, context)
             # Preserve only the removed updater's boundary writes. Other active
             # updaters were materialized so dependency reads were current, but
@@ -1200,7 +1220,10 @@ class Animatable:
                     event.caller.id,
                     span.end_event,
                     context.timespan.current_time,
+                    record,
                 )
+            if record is not None:
+                timeline.unsettled_removals.add(record, span.end_event, writes)
             _warn_removal_cancels(cancelled, event.caller)
 
     def remove_all_updaters(self):
@@ -1451,7 +1474,7 @@ class Animatable:
         timeline.modify_attribute(key, inds, value)
         return self
 
-    def _setattr_and_rebatch_without_record(self, key, value):
+    def _setattr_and_rebatch_without_record(self, key, value, based_on=_ITSELF):
         """Internal: overwrite an attribute, re-allocating rows if the shape changed.
 
         Unlike :meth:`~.Animatable._setattr_without_record`, this copes with a value
@@ -1468,6 +1491,12 @@ class Animatable:
             Name of the animatable attribute.
         value
             New value; may have a different batch size from the current one.
+        based_on
+            The Mob whose current state the value was worked out from (or a list of
+            Mobs, without their children), or ``None`` if it depends on no Mob's.
+            Defaults to this object. An updater removed
+            in a block that is still open may leave that state somewhere else once
+            the block has its final length, and the value then follows it.
 
         Returns
         -------
@@ -1476,22 +1505,28 @@ class Animatable:
         """
         value = cast_to_tensor(value)
         timeline = self.scene.timeline_manager
-        timeline.add_mob_attr(self, key, value)
-        attr_timeline = timeline.attr_to_timeline[key]
-        inds = attr_timeline.mob_id_to_inds[self.id]
-        if inds.shape[0] == value.shape[-2]:
-            attr_timeline.modify(inds, value)
-            attr_timeline.carry_to_new_rows(self.id)
-        elif self.data_sub_inds is not None:
-            raise UnsupportedFeatureError(
-                f"This {type(self).__name__} is a part of a larger Mob, as text[0] is "
-                "of its text, and cannot be given a new shape in place: its points "
-                "are kept together with the other parts'. If this came from "
-                "become(..., detach_history=False), leave detach_history out and go "
-                "on with the Mob that become() returns."
-            )
-        else:
-            attr_timeline.add(self, value, overwrite=True)
+        unsettled = timeline.unsettled_removals
+        with (
+            nullcontext()
+            if unsettled is None
+            else unsettled.laying_out(self, key, based_on)
+        ):
+            timeline.add_mob_attr(self, key, value)
+            attr_timeline = timeline.attr_to_timeline[key]
+            inds = attr_timeline.mob_id_to_inds[self.id]
+            if inds.shape[0] == value.shape[-2]:
+                attr_timeline.modify(inds, value)
+                attr_timeline.carry_to_new_rows(self.id)
+            elif self.data_sub_inds is not None:
+                raise UnsupportedFeatureError(
+                    f"This {type(self).__name__} is a part of a larger Mob, as text[0] is "
+                    "of its text, and cannot be given a new shape in place: its points "
+                    "are kept together with the other parts'. If this came from "
+                    "become(..., detach_history=False), leave detach_history out and go "
+                    "on with the Mob that become() returns."
+                )
+            else:
+                attr_timeline.add(self, value, overwrite=True)
         self.batch_size = max(self.batch_size, value.shape[-2])
         return self
 
@@ -2172,6 +2207,9 @@ class Animatable:
                 value = getattr(self, attr, None)
                 if not clone._init_cloned_attr(attr, value):
                     setattr(clone, attr, value)
+            unsettled = self.scene.timeline_manager.unsettled_removals
+            if unsettled is not None:
+                unsettled.note_copy(self, clone)
         if self.is_spawned() and spawn:
             clone.spawn(animate_creation)
         if copy_recursive:
@@ -2874,7 +2912,7 @@ class Animatable:
             node = nodes[0]
             current = node.get_animated_attribute("opacity", _scope=scope)
             if animate:
-                node._apply_change("opacity", -current, recursive=False, scope=scope)
+                node._fade_rows_out(current, scope, recursive=False)
             else:
                 with Off(animation_manager=self.animation_manager):
                     node._setattr_and_record_modification(
@@ -2933,6 +2971,18 @@ class Animatable:
                 c._destroy_recursive_per_mob(animate, kept)
         return self
 
+    def _fade_rows_out(self, current, scope, **kwargs):
+        """Record the opacity rows in ``scope``, now ``current``, going to zero."""
+        change = -current
+        self._apply_change("opacity", change, scope=scope, **kwargs)
+        self._note_aim(
+            "change",
+            change,
+            lambda mob: {
+                "change": -mob.get_animated_attribute("opacity", _scope=scope)
+            },
+        )
+
     def _collated_fade_out(self, nodes):
         """Fade ``nodes`` out with one recorded animation instead of one each.
 
@@ -2944,7 +2994,7 @@ class Animatable:
         if scope is None:
             return
         current = self.get_animated_attribute("opacity", copy=True, _scope=scope)
-        self._apply_change("opacity", -current, scope=scope)
+        self._fade_rows_out(current, scope)
 
     def init(self):
         """Internal: run this Mob's initialization hooks.

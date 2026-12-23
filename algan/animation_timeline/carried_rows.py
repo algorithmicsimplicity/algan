@@ -188,6 +188,31 @@ class CarriedRows:
             (carried.attr, carried.old_rows) for carried in self.event.kwargs["carried"]
         )
 
+    def rest_again(self, attribute):
+        """Take what the old rows hold now for what they held at the split.
+
+        For a recording corrected and played again
+        (:mod:`~algan.animation_timeline.updater_settlement`), as it reaches the
+        split: the old rows then stand somewhere else than when it was recorded.
+        """
+        self.old_rest = attribute.get(self.old_rows)
+        self._nearest = None
+
+    def rewritten(self, attribute):
+        """Take what the new rows hold now for what they were given at the split,
+        and have the later splits that read them do the same.
+        """
+        rows = self.edit.indexes.view(-1)
+        self.edit.values = attribute.get(rows)
+        self._nearest = None
+        for reader in self.readers:
+            read = torch.isin(reader.old_rows, rows)
+            if read.any():
+                rest = reader.old_rest.clone()
+                rest[:, read] = attribute.get(reader.old_rows[read]).to(rest)
+                reader.old_rest = rest
+                reader._nearest = None
+
     def states(self, attribute):
         """What the new rows hold in each frame being replayed, ``[T, R, D]``."""
         now = attribute.get(self.old_rows)

@@ -403,6 +403,7 @@ _INTERNAL_EXPORT_MODULES = (
     "algan.animatable_base.mob_movement",
     "algan.animatable_base.mob_orientation",
     "algan.animation_timeline.timeline",
+    "algan.animation_timeline.updater_settlement",
     "algan.mobs.nonplanar_circuit",
     "algan.rendering.logical_pn",
     "algan.rendering.mps_compat",

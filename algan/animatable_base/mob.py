@@ -2158,6 +2158,52 @@ class Mob(
         finally:
             self.__dict__["_writing_displacement"] = previous
 
+    @contextlib.contextmanager
+    def _aiming(self, work_out, *reads):
+        """Say how the value the writes inside are given was worked out.
+
+        ``set_x``, ``move_next_to``, ``scale`` and others read where the Mob is
+        and hand a setter the state to reach, and only the change to it is
+        recorded. If an updater removed earlier in a block turns out to have
+        left the Mob elsewhere
+        (:meth:`~algan.animation_timeline.updater_settlement.UnsettledRemovals.settle`),
+        that change no longer leads where the line said. ``work_out(mob)``
+        returns the state to reach again, from the state ``mob`` is in then;
+        ``reads`` are the other Mobs it looks at. The outermost ``_aiming``
+        counts. Does nothing when there is no such removal.
+        """
+        if (
+            self.scene.timeline_manager.unsettled_removals is None
+            or self.__dict__.get("_aim") is not None
+        ):
+            yield
+            return
+        self.__dict__["_aim"] = (work_out, reads)
+        try:
+            yield
+        finally:
+            self.__dict__["_aim"] = None
+
+    def _note_aim(self, name, value, work_out, reads=()):
+        """Tell the call just made with ``value`` as its argument ``name`` how to
+        work its arguments out again (``work_out(mob)`` returns them by name).
+        See :meth:`_aiming`; does nothing when no removal may need it.
+        """
+        timeline = self.scene.timeline_manager
+        unsettled = timeline.unsettled_removals
+        if unsettled is None:
+            return
+        for call in (timeline.last_recorded_event, unsettled.last_call):
+            # The call of this very write: one made inside another recorded
+            # call has none of its own and leaves the last one standing.
+            if (
+                call is not None
+                and call.caller is self
+                and call.kwargs.get(name) is value
+            ):
+                unsettled.note_aim(call, work_out, reads)
+                return
+
     def _note_absolute_target(self, attr, value, change, include_descendants):
         """Tell the event ``_apply_change`` just recorded that its change was
         worked out to reach ``value``.
@@ -2168,9 +2214,22 @@ class Mob(
         :meth:`~algan.animation_timeline.timeline.AnimationTimeline.record_updater_removal`
         re-bases an animation written just before the removal onto the state
         the updater left. Knowing the target, it can work the change out again
-        so the animation still ends where the line said. Nothing else reads
-        this, and nothing is noted for a write that records no event.
+        so the animation still ends where the line said. A removal corrected
+        once its block has rescaled uses it the same way, on writes made after
+        the removal, and there also knows what :meth:`_aiming` says. Nothing
+        else reads this, and nothing is noted for a write that records no event.
         """
+        aim = self.__dict__.get("_aim")
+        if aim is not None:
+            work_out, reads = aim
+
+            def change_to_reach(mob):
+                current = mob.get_animated_attribute(
+                    attr, include_descendants=include_descendants, copy=False
+                )
+                return {"change": work_out(mob) - current}
+
+            self._note_aim("change", change, change_to_reach, reads)
         if self.__dict__.get("_writing_displacement", False):
             # The line gave a displacement (_writing_a_displacement), and the
             # recorded change is already it.
@@ -2187,6 +2246,18 @@ class Mob(
             and event.kwargs.get("change") is change
         ):
             event.absolute_target = (value, include_descendants)
+            return
+        # An instant write has no event; what stands in for one is kept only
+        # while an updater's removal may still have to be corrected.
+        unsettled = getattr(timeline, "unsettled_removals", None)
+        call = None if unsettled is None else unsettled.last_call
+        if (
+            call is not None
+            and call.caller is self
+            and call.kwargs.get("attr") == attr
+            and call.kwargs.get("change") is change
+        ):
+            call.absolute_target = (value, include_descendants)
 
     def set_animated_attribute(self, attr: str, value, recursive: bool = True) -> Mob:
         """Animate one animatable attribute to a new value, by name.
@@ -2642,6 +2713,28 @@ class Mob(
     @basis.setter
     def basis(self, basis: torch.Tensor):
         """Set the Mob's orientation and scale, turning and scaling its children with it."""
+        recursive = not self._prevent_recursive_sets
+        arguments = self._basis_change_to(basis, recursive)
+        if arguments is None:
+            return
+        self._apply_basis_change(**arguments)
+        if self.scene.timeline_manager.unsettled_removals is None:
+            return
+        # The change is relative to the basis the Mob had here, so a Mob that
+        # turns out to have another one needs another change (_aiming).
+        value = arguments["default_basis"]
+        work_out, reads = self.__dict__.get("_aim") or (lambda _mob: value, ())
+        self._note_aim(
+            "change",
+            arguments["change"],
+            lambda mob: mob._basis_change_to(work_out(mob), recursive),
+            reads,
+        )
+
+    def _basis_change_to(self, basis, recursive):
+        """The arguments of :meth:`_apply_basis_change` that take the Mob from its
+        current basis to ``basis``.
+        """
         value = cast_to_tensor(basis)
         # The other authoring funnel beside set_animated_attribute: rotate,
         # scale and scale_coefficient all land here rather than there.
@@ -2653,9 +2746,10 @@ class Mob(
         my_basis = self.get_animated_attribute(
             "basis", include_descendants=False, default=value, copy=False
         )
-        if self._unrecorded_and_unchanged("basis", value, my_basis):
-            return
-        recursive = not self._prevent_recursive_sets
+        if getattr(
+            self.scene.timeline_manager, "unsettled_removals", None
+        ) is None and self._unrecorded_and_unchanged("basis", value, my_basis):
+            return None
         timeline = self.scene.timeline_manager
         # A Mob scaled to nothing along an axis has a basis with no inverse,
         # so a change relative to it is no change at all and the Mob stayed at
@@ -2703,13 +2797,13 @@ class Mob(
             rest_local = self._remembered_rest_shape(recursive)
             if rest_local is not None:
                 timeline.keep_for_replay(replay_key, rest_local)
-        self._apply_basis_change(
-            change,
-            default_basis=value,
-            recursive=recursive,
-            rest_local=rest_local,
-            collapsed=collapsed,
-        )
+        return {
+            "change": change,
+            "default_basis": value,
+            "recursive": recursive,
+            "rest_local": rest_local,
+            "collapsed": collapsed,
+        }
 
     def _collapse_key(self, recursive):
         """The rows a remembered collapse belongs to, as a comparable key."""
@@ -3049,21 +3143,24 @@ class Mob(
 
         """
         scale_coefficient = cast_to_tensor(scale_coefficient)
+        recursive = not self._prevent_recursive_sets
+        with self._aiming(
+            lambda mob: mob._basis_scaled_to(scale_coefficient, recursive)
+        ):
+            self.basis = self._basis_scaled_to(scale_coefficient, recursive)
+        return self
+
+    def _basis_scaled_to(self, scale_coefficient, recursive=True):
+        """The Mob's current basis with its rows' lengths set to ``scale_coefficient``."""
         basis = self.basis
         rows = unsquish(basis, -1, 3)
-        if self._unrecorded_and_unchanged(
-            "basis", scale_coefficient, rows.norm(p=2, dim=-1)
-        ):
-            return self
         directions = F.normalize(rows, p=2, dim=-1)
         # A row scaled to zero has no direction to scale along; take back the
         # one it had (see the basis setter).
-        collapsed = self._collapse_for_write(basis, not self._prevent_recursive_sets)
+        collapsed = self._collapse_for_write(basis, recursive)
         if collapsed is not None:
             directions = _regrown_directions(rows, directions, collapsed[0])
-        new_basis = squish(directions * scale_coefficient.unsqueeze(-1), -2, -1)
-        self.basis = new_basis
-        return self
+        return squish(directions * scale_coefficient.unsqueeze(-1), -2, -1)
 
     def get_normal(self) -> torch.Tensor:
         """Get the Mob's surface normal, i.e. the way it faces.
@@ -3179,11 +3276,16 @@ class Mob(
         )
         new_scale = scale_factor * self.scale_coefficient
         # Use the 'set' method to apply the new scale coefficient, which handles animation and recursion
-        return (
-            self.set(scale_coefficient=new_scale)
-            if recursive
-            else self.set_non_recursive(scale_coefficient=new_scale)
-        )
+        with self._aiming(
+            lambda mob: mob._basis_scaled_to(
+                scale_factor * mob.scale_coefficient, recursive
+            )
+        ):
+            return (
+                self.set(scale_coefficient=new_scale)
+                if recursive
+                else self.set_non_recursive(scale_coefficient=new_scale)
+            )
 
     scale = _GuardedMethod(
         scale,
